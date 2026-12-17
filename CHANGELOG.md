@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.1.2 — Module path, offline HEAD & mobile UI patch
+
+- Fixed PDF.js dynamic import path in `js/vendor-loader.js` using `new URL('../vendor/...', import.meta.url)` so `/vendor/pdf.min.mjs` resolves from site root instead of `/js/vendor/`.
+- Verified both `pdf.min.mjs` and `pdf.worker.min.mjs` locally before choosing local mode, and check Cache Storage first so offline detection works reliably without a network `HEAD` request.
+- Updated `sw.js` cache namespace to `v2.1.2` and added offline `HEAD` request support for `/vendor/` assets.
+- Fixed mobile top header layout in `css/layout.css` so the search bar wraps cleanly to full width on small screens.
+- Wrapped backup restore actions in `try/catch`, reloaded restored preferences immediately into memory, and paginated search result cards (100 per batch) while keeping full occurrence counts.
+
 ## 2.1.1 — Reliability patch
 
 - Restrict service-worker cache cleanup to caches owned by Porashona.

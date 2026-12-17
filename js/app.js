@@ -475,17 +475,37 @@ function bindGlobalEvents() {
         {
           label: 'Replace All', cls: 'btn-danger', onClick: async (c) => {
             c();
-            await applyBackupRestore(parsed, 'replace', (m) => { $('backupProgressText').textContent = m; });
-            await refreshAllViews();
-            showToast('Full library replaced from backup.');
+            try {
+              await applyBackupRestore(parsed, 'replace', (m) => { $('backupProgressText').textContent = m; });
+              const restoredPrefs = await db.getSetting('prefs', null);
+              if (restoredPrefs) {
+                state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs };
+                applyPrefsToDom();
+              }
+              await refreshAllViews();
+              showToast('Full library replaced from backup.');
+            } catch (restoreErr) {
+              $('backupProgressText').textContent = '';
+              showToast(`Restore failed: ${restoreErr.message}`);
+            }
           }
         },
         {
           label: 'Merge (Recommended)', cls: 'btn-primary', onClick: async (c) => {
             c();
-            await applyBackupRestore(parsed, 'merge', (m) => { $('backupProgressText').textContent = m; });
-            await refreshAllViews();
-            showToast('Backup merged into library!');
+            try {
+              await applyBackupRestore(parsed, 'merge', (m) => { $('backupProgressText').textContent = m; });
+              const restoredPrefs = await db.getSetting('prefs', null);
+              if (restoredPrefs) {
+                state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs };
+                applyPrefsToDom();
+              }
+              await refreshAllViews();
+              showToast('Backup merged into library!');
+            } catch (restoreErr) {
+              $('backupProgressText').textContent = '';
+              showToast(`Restore failed: ${restoreErr.message}`);
+            }
           }
         }
       ]);
@@ -1854,19 +1874,31 @@ async function renderDrawerTab(tab) {
       }
 
       statusEl.textContent = `${out.totalOccurrences} occurrence(s) across ${out.pageCount} page(s)`;
-      resEl.innerHTML = out.matches.map((m) => {
-        const hl = escapeHtml(m.snippet).replace(out.regex, (s) => `<mark>${s}</mark>`);
-        return `
-          <div class="search-hit-card ${m.globalIndex === searchEngine.activeMatchIndex ? 'active' : ''}" data-match-idx="${m.globalIndex}">
-            <div style="font-size:0.72rem;color:var(--accent-gold);margin-bottom:3px;">Page ${m.page} · Match #${m.globalIndex + 1}</div>
-            <div style="font-size:0.82rem;line-height:1.45;">${hl}</div>
-          </div>
-        `;
-      }).join('');
-
-      resEl.querySelectorAll('[data-match-idx]').forEach((card) => {
-        card.addEventListener('click', () => jumpToSearchMatch(Number(card.dataset.matchIdx)));
-      });
+      let renderedLimit = 100;
+      const renderMatchBatch = () => {
+        const slice = out.matches.slice(0, renderedLimit);
+        const cardsHtml = slice.map((m) => {
+          const hl = escapeHtml(m.snippet).replace(out.regex, (s) => `<mark>${s}</mark>`);
+          return `
+            <div class="search-hit-card ${m.globalIndex === searchEngine.activeMatchIndex ? 'active' : ''}" data-match-idx="${m.globalIndex}">
+              <div style="font-size:0.72rem;color:var(--accent-gold);margin-bottom:3px;">Page ${m.page} · Match #${m.globalIndex + 1}</div>
+              <div style="font-size:0.82rem;line-height:1.45;">${hl}</div>
+            </div>
+          `;
+        }).join('');
+        const moreBtnHtml = renderedLimit < out.matches.length
+          ? `<button id="srchLoadMoreBtn" class="btn btn-ghost btn-sm" style="width:100%;margin-top:6px;" type="button">Show more (${out.matches.length - renderedLimit} remaining)</button>`
+          : '';
+        resEl.innerHTML = cardsHtml + moreBtnHtml;
+        resEl.querySelectorAll('[data-match-idx]').forEach((card) => {
+          card.addEventListener('click', () => jumpToSearchMatch(Number(card.dataset.matchIdx)));
+        });
+        $('srchLoadMoreBtn')?.addEventListener('click', () => {
+          renderedLimit += 100;
+          renderMatchBatch();
+        });
+      };
+      renderMatchBatch();
     };
 
     const jumpToSearchMatch = async (idx) => {

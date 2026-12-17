@@ -1,10 +1,10 @@
-/* পড়াশোনা (Porashona) Service Worker v2.1.1
+/* পড়াশোনা (Porashona) Service Worker v2.1.2
  * Precaches full local app shell + optional bundled /vendor/ libraries
  * Caches the app shell and explicitly reports whether local PDF engines are present.
  * Runtime CDN fallbacks require a connection and are not represented as offline-ready.
  */
-const SHELL_CACHE = 'porashona-shell-v2.1.1';
-const VENDOR_CACHE = 'porashona-vendor-v2.1.1';
+const SHELL_CACHE = 'porashona-shell-v2.1.2';
+const VENDOR_CACHE = 'porashona-vendor-v2.1.2';
 
 const APP_SHELL = [
   './',
@@ -125,6 +125,20 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  if (req.method === 'HEAD') {
+    const headUrl = new URL(req.url);
+    if (headUrl.pathname.includes('/vendor/')) {
+      event.respondWith((async () => {
+        const cache = await caches.open(VENDOR_CACHE);
+        const cached = await cache.match(headUrl.href);
+        if (cached) {
+          return new Response(null, { status: 200, headers: cached.headers });
+        }
+        return fetch(req);
+      })());
+    }
+    return;
+  }
   if (req.method !== 'GET') return;
 
   const url = new URL(req.url);

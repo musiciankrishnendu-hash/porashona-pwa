@@ -1,25 +1,27 @@
 /**
- * Vendor Loader for পড়াশোনা
- * Priority 1: Locally bundled ./vendor/* files (created automatically by Vercel/Netlify build or `npm run build`).
- * Priority 2: Pinned CDN mirrors, immediately cached into Service Worker Cache Storage for 100% offline reuse.
+ * Vendor Loader for পড়াশোনা (v2.1.2)
+ * Priority 1: Locally bundled /vendor/* files resolved relative to this module (../vendor/*).
+ * Priority 2: Pinned CDN mirrors, immediately cached into Service Worker Cache Storage.
  */
+const resolveLocalVendor = (filename) => new URL(`../vendor/${filename}`, import.meta.url).href;
+
 const VENDOR_MAP = {
   pdfjs: {
-    local: './vendor/pdf.min.mjs',
-    workerLocal: './vendor/pdf.worker.min.mjs',
+    local: resolveLocalVendor('pdf.min.mjs'),
+    workerLocal: resolveLocalVendor('pdf.worker.min.mjs'),
     cdn: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.min.mjs',
     workerCdn: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build/pdf.worker.min.mjs'
   },
   pdflib: {
-    local: './vendor/pdf-lib.min.js',
+    local: resolveLocalVendor('pdf-lib.min.js'),
     cdn: 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'
   },
   jszip: {
-    local: './vendor/jszip.min.js',
+    local: resolveLocalVendor('jszip.min.js'),
     cdn: 'https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js'
   },
   tesseract: {
-    local: './vendor/tesseract.min.js',
+    local: resolveLocalVendor('tesseract.min.js'),
     cdn: 'https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js'
   }
 };
@@ -28,9 +30,19 @@ let pdfjsCache = null;
 const scriptPromises = new Map();
 
 async function assetExistsLocally(url) {
+  // Check Cache Storage first so offline detection works without a network HEAD request
+  try {
+    if ('caches' in window) {
+      const cached = await caches.match(url);
+      if (cached && cached.ok) return true;
+    }
+  } catch {}
+
   try {
     const res = await fetch(url, { method: 'HEAD' });
-    return res.ok && Number(res.headers.get('content-length') || 100) > 50;
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!res.ok || contentType.includes('text/html')) return false;
+    return Number(res.headers.get('content-length') || 100) > 50;
   } catch {
     return false;
   }
@@ -56,9 +68,13 @@ function loadClassicScript(src) {
 
 export async function loadPdfJs() {
   if (pdfjsCache) return pdfjsCache;
-  const hasLocal = await assetExistsLocally(VENDOR_MAP.pdfjs.local);
-  const moduleUrl = hasLocal ? VENDOR_MAP.pdfjs.local : VENDOR_MAP.pdfjs.cdn;
-  const workerUrl = hasLocal ? VENDOR_MAP.pdfjs.workerLocal : VENDOR_MAP.pdfjs.workerCdn;
+  const [hasLocalMod, hasLocalWorker] = await Promise.all([
+    assetExistsLocally(VENDOR_MAP.pdfjs.local),
+    assetExistsLocally(VENDOR_MAP.pdfjs.workerLocal)
+  ]);
+  const useLocal = hasLocalMod && hasLocalWorker;
+  const moduleUrl = useLocal ? VENDOR_MAP.pdfjs.local : VENDOR_MAP.pdfjs.cdn;
+  const workerUrl = useLocal ? VENDOR_MAP.pdfjs.workerLocal : VENDOR_MAP.pdfjs.workerCdn;
 
   const pdfjs = await import(/* @vite-ignore */ moduleUrl);
   pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
@@ -96,10 +112,10 @@ export async function precacheOfflineEngines() {
   for (const key of ['pdfjs', 'pdflib', 'jszip']) {
     const entry = VENDOR_MAP[key];
     const hasLocal = await assetExistsLocally(entry.local);
-    urls.push(hasLocal ? new URL(entry.local, location.href).href : entry.cdn);
+    urls.push(hasLocal ? entry.local : entry.cdn);
     if (entry.workerLocal) {
       const hasLocalWorker = await assetExistsLocally(entry.workerLocal);
-      urls.push(hasLocalWorker ? new URL(entry.workerLocal, location.href).href : entry.workerCdn);
+      urls.push(hasLocalWorker ? entry.workerLocal : entry.workerCdn);
     }
   }
 

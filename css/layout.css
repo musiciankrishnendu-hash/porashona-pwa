@@ -617,7 +617,16 @@
   .side-rail { display: none; }
   .mobile-brand { display: flex; }
   .mobile-nav { display: flex; }
-  .top-header { padding: calc(10px + var(--safe-top)) 14px 10px; }
+  .top-header {
+    padding: calc(10px + var(--safe-top)) 14px 10px;
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+  .header-search {
+    order: 3;
+    flex: 1 0 100%;
+    max-width: 100%;
+  }
   .view-scroll { padding: 16px 14px calc(var(--bottom-nav-height) + 26px + var(--safe-bottom)); }
   .books-grid { grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 12px; }
   .cards-stack { grid-template-columns: 1fr; }
