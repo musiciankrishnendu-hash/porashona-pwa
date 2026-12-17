@@ -1,0 +1,95 @@
+{
+  "id": "./?source=pwa",
+  "name": "পড়াশোনা — Literary PDF & Book Studio",
+  "short_name": "পড়াশোনা",
+  "description": "Offline-first bilingual Bengali & English PDF, Markdown, and Text reading studio with geometric highlights, indexed search, multilingual TTS, vocabulary flashcards, and full ZIP library backups.",
+  "lang": "bn",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": [
+    "window-controls-overlay",
+    "standalone",
+    "minimal-ui"
+  ],
+  "orientation": "any",
+  "theme_color": "#141923",
+  "background_color": "#141923",
+  "categories": [
+    "books",
+    "education",
+    "productivity"
+  ],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "file_handlers": [
+    {
+      "action": "./index.html",
+      "accept": {
+        "application/pdf": [
+          ".pdf"
+        ],
+        "text/markdown": [
+          ".md",
+          ".markdown"
+        ],
+        "text/plain": [
+          ".txt"
+        ]
+      }
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Library / সংগ্রহ",
+      "short_name": "সংগ্রহ",
+      "url": "./index.html#library",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Quotes & Notes / উদ্ধৃতি",
+      "short_name": "উদ্ধৃতি",
+      "url": "./index.html#quotes",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    },
+    {
+      "name": "Vocabulary / শব্দকোষ",
+      "short_name": "শব্দকোষ",
+      "url": "./index.html#vocab",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192"
+        }
+      ]
+    }
+  ]
+}

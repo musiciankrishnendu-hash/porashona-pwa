@@ -1,0 +1,150 @@
+/* পড়াশোনা (Porashona) — Editorial Literary Design System
+ * Distinct from ReadEra: Warm Parchment, Royal Indigo, Terracotta & Antique Brass.
+ * Zero CDN dependencies: System + Bengali-optimized serif & sans stacks.
+ */
+
+:root {
+  --font-serif: "Noto Serif Bengali", "Kalpurush", "SolaimanLipi", "Bangla Sangam MN", "Nirmala UI", Georgia, "Cambria", "Times New Roman", serif;
+  --font-sans: "Noto Sans Bengali", "Hind Siliguri", "Kohinoor Bangla", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  /* Default UI Theme: Deep Literary Indigo Atelier */
+  --bg-app: #121722;
+  --bg-surface: #1a2130;
+  --bg-surface-2: #222b3e;
+  --bg-elevated: #283349;
+  --bg-glass: rgba(20, 26, 38, 0.88);
+  --border-subtle: rgba(235, 224, 205, 0.11);
+  --border-strong: rgba(235, 224, 205, 0.22);
+
+  --text-primary: #f6f1e7;
+  --text-secondary: #b9c1d0;
+  --text-muted: #8490a6;
+
+  --accent-primary: #c85d42;      /* Warm Terracotta Vermilion */
+  --accent-primary-hover: #dc6d51;
+  --accent-gold: #d99b26;         /* Antique Brass Gold */
+  --accent-gold-soft: rgba(217, 155, 38, 0.18);
+  --accent-sage: #4a9e7c;         /* Botanical Sage */
+  --accent-sky: #4e8fc2;
+  --accent-rose: #c95b7a;
+  --accent-violet: #8c6ec9;
+
+  /* Highlight Palette (5 Literary Inks) */
+  --hl-gold: rgba(242, 198, 73, 0.42);
+  --hl-mint: rgba(88, 196, 148, 0.38);
+  --hl-rose: rgba(232, 114, 144, 0.38);
+  --hl-sky: rgba(96, 174, 232, 0.38);
+  --hl-violet: rgba(168, 134, 236, 0.38);
+
+  --hl-gold-solid: #e8b32a;
+  --hl-mint-solid: #3ea87b;
+  --hl-rose-solid: #d95d7e;
+  --hl-sky-solid: #4794d4;
+  --hl-violet-solid: #9370db;
+
+  /* Reader Surface Defaults (updated by reading theme) */
+  --reader-stage-bg: #232a38;
+  --reader-paper-bg: #fbf8f1;
+  --reader-paper-text: #1f232b;
+  --reader-paper-muted: #5f6673;
+  --reader-paper-border: rgba(31, 35, 43, 0.12);
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-pill: 999px;
+
+  --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.24);
+  --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.36);
+  --shadow-lg: 0 20px 54px rgba(0, 0, 0, 0.52);
+
+  --rail-width: 248px;
+  --bottom-nav-height: 66px;
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-top: env(safe-area-inset-top, 0px);
+}
+
+/* Optional Light Shell Theme */
+[data-ui-theme="parchment"] {
+  --bg-app: #f5f0e6;
+  --bg-surface: #fbf8f1;
+  --bg-surface-2: #efe8da;
+  --bg-elevated: #ffffff;
+  --bg-glass: rgba(251, 248, 241, 0.92);
+  --border-subtle: rgba(35, 29, 22, 0.11);
+  --border-strong: rgba(35, 29, 22, 0.22);
+  --text-primary: #1f1b16;
+  --text-secondary: #534a40;
+  --text-muted: #827668;
+  --shadow-sm: 0 2px 8px rgba(31, 27, 22, 0.08);
+  --shadow-md: 0 10px 28px rgba(31, 27, 22, 0.12);
+}
+
+/* Reader Color Modes */
+[data-reader-theme="day"] {
+  --reader-stage-bg: #e8e2d5;
+  --reader-paper-bg: #fbf8f1;
+  --reader-paper-text: #1c2026;
+  --reader-paper-muted: #5d6470;
+  --reader-paper-border: rgba(28, 32, 38, 0.12);
+}
+
+[data-reader-theme="sepia"] {
+  --reader-stage-bg: #dfd2b8;
+  --reader-paper-bg: #f3e7cf;
+  --reader-paper-text: #342617;
+  --reader-paper-muted: #6e5840;
+  --reader-paper-border: rgba(52, 38, 23, 0.16);
+}
+
+[data-reader-theme="twilight"] {
+  --reader-stage-bg: #181a24;
+  --reader-paper-bg: #232635;
+  --reader-paper-text: #d7dceb;
+  --reader-paper-muted: #939cb4;
+  --reader-paper-border: rgba(215, 220, 235, 0.12);
+}
+
+[data-reader-theme="night"] {
+  --reader-stage-bg: #090b10;
+  --reader-paper-bg: #12151e;
+  --reader-paper-text: #d0d5df;
+  --reader-paper-muted: #828b9c;
+  --reader-paper-border: rgba(208, 213, 223, 0.1);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  touch-action: manipulation;
+}
+
+button, input, select, textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+  background: none;
+  border: none;
+  padding: 0;
+}
+
+.hidden { display: none !important; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0,0,0,0); border: 0;
+}

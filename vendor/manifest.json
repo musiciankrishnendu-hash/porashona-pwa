@@ -1,0 +1,5 @@
+{
+  "builtAt": null,
+  "assets": [],
+  "note": "Run `npm run build` or deploy to Vercel/Netlify to bundle PDF.js, pdf-lib, and JSZip locally into /vendor/."
+}

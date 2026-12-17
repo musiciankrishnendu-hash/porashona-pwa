@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="bn" data-ui-theme="indigo" data-reader-theme="day">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#141923">
+  <meta name="description" content="পড়াশোনা — Offline-first Bengali & English PDF, Markdown, and Book Studio PWA">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="পড়াশোনা">
+  <title>পড়াশোনা — Literary PDF &amp; Book Studio</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="./icons/favicon.svg">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./css/tokens.css">
+  <link rel="stylesheet" href="./css/layout.css">
+  <link rel="stylesheet" href="./css/reader.css">
+  <link rel="stylesheet" href="./css/components.css">
+</head>
+<body>
+  <!-- Software Dimmer Overlay -->
+  <div id="dimmerVeil" class="dimmer-veil" aria-hidden="true"></div>
+
+  <!-- Main Application Shell -->
+  <div id="appShell" class="app-shell">
+    <!-- Desktop Editorial Navigation Rail -->
+    <aside class="side-rail" aria-label="Main navigation">
+      <div class="brand-lockup">
+        <div class="brand-mark">
+          <img src="./icons/icon-192.png" alt="পড়াশোনা লোগো">
+        </div>
+        <div>
+          <div class="brand-title">পড়াশোনা</div>
+          <div class="brand-sub">Literary Studio</div>
+        </div>
+      </div>
+
+      <button id="railImportBtn" class="btn btn-primary" type="button">
+        <span data-icon="plus"></span> বই যোগ করুন / Import
+      </button>
+
+      <nav class="rail-nav">
+        <button class="rail-btn active" data-nav="library" type="button">
+          <span data-icon="books"></span> সংগ্রহ · Library
+          <span id="badgeBooks" class="badge">0</span>
+        </button>
+        <button class="rail-btn" data-nav="quotes" type="button">
+          <span data-icon="quote"></span> উদ্ধৃতি · Quotes
+          <span id="badgeQuotes" class="badge">0</span>
+        </button>
+        <button class="rail-btn" data-nav="vocab" type="button">
+          <span data-icon="dictionary"></span> শব্দকোষ · Vocab
+          <span id="badgeVocab" class="badge">0</span>
+        </button>
+        <button class="rail-btn" data-nav="stats" type="button">
+          <span data-icon="stats"></span> অগ্রগতি · Goals
+        </button>
+        <button class="rail-btn" data-nav="backup" type="button">
+          <span data-icon="archive"></span> ব্যাকআপ · Offline
+        </button>
+      </nav>
+
+      <div class="rail-footer">
+        <button id="installPwaBtn" class="btn btn-gold btn-sm hidden" type="button">
+          <span data-icon="download"></span> Install পড়াশোনা
+        </button>
+        <button id="toggleShellThemeBtn" class="btn btn-ghost btn-sm" type="button">
+          <span data-icon="theme"></span> Switch Shell Theme
+        </button>
+        <div id="offlineStatusPill" class="offline-pill">
+          <span id="offlineStatusDot" class="status-dot"></span>
+          <span id="offlineStatusText">Checking PWA cache…</span>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content Column -->
+    <div class="main-workspace">
+      <header class="top-header">
+        <div class="mobile-brand">
+          <div class="brand-mark" style="width:34px;height:34px;border-radius:9px;">
+            <img src="./icons/icon-192.png" alt="পড়াশোনা">
+          </div>
+          <span class="brand-title" style="font-size:1.15rem;">পড়াশোনা</span>
+        </div>
+
+        <div class="header-search">
+          <span data-icon="search"></span>
+          <input id="globalSearchInput" type="search" placeholder="Search books, authors, quotes, or words…" aria-label="Search library">
+        </div>
+
+        <div class="header-actions">
+          <button id="topImportBtn" class="btn btn-primary btn-sm" type="button" title="Import PDF, Markdown, or TXT">
+            <span data-icon="upload"></span> <span>Import</span>
+          </button>
+          <button id="mobileInstallBtn" class="icon-btn hidden" type="button" title="Install App">
+            <span data-icon="download"></span>
+          </button>
+          <button id="toggleViewModeBtn" class="icon-btn" type="button" title="Toggle Grid/List View">
+            <span data-icon="grid"></span>
+          </button>
+        </div>
+      </header>
+
+      <input id="fileImportInput" type="file" accept=".pdf,.md,.markdown,.txt,application/pdf,text/markdown,text/plain" multiple class="hidden">
+
+      <main class="view-scroll">
+        <!-- VIEW 1: LIBRARY -->
+        <section id="view-library" class="view-panel active">
+          <div id="continueBanner" class="continue-banner hidden">
+            <div class="continue-meta">
+              <div id="continueCover" class="continue-cover"></div>
+              <div>
+                <div class="eyebrow">পড়া চালিয়ে যান · Continue Reading</div>
+                <div id="continueTitle" class="continue-title"></div>
+                <div id="continueSub" class="continue-sub"></div>
+              </div>
+            </div>
+            <button id="continueReadBtn" class="btn btn-gold" type="button">
+              <span data-icon="bookOpen"></span> Resume Page
+            </button>
+          </div>
+
+          <div class="filter-bar">
+            <div id="collectionChips" class="chip-row"></div>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <button id="newCollectionBtn" class="btn btn-ghost btn-sm" type="button">+ Collection</button>
+              <select id="librarySortSelect" class="select-input" style="width:auto;padding:6px 10px;font-size:0.8rem;" aria-label="Sort books">
+                <option value="recent">Recently Read</option>
+                <option value="added">Recently Added</option>
+                <option value="title">Title (A–Z)</option>
+                <option value="author">Author</option>
+                <option value="progress">Progress</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="booksGrid" class="books-grid"></div>
+        </section>
+
+        <!-- VIEW 2: QUOTES & NOTES -->
+        <section id="view-quotes" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h1 class="section-title">উদ্ধৃতি ও নোট · Quotes &amp; Notes</h1>
+              <p class="section-sub">Geometric highlights, sticky notes, and shareable quote cards from all books.</p>
+            </div>
+            <div class="chip-row" id="quoteColorFilters">
+              <button class="chip active" data-qcolor="all" type="button">All</button>
+              <button class="chip" data-qcolor="gold" type="button">Gold</button>
+              <button class="chip" data-qcolor="mint" type="button">Mint</button>
+              <button class="chip" data-qcolor="rose" type="button">Rose</button>
+              <button class="chip" data-qcolor="sky" type="button">Sky</button>
+              <button class="chip" data-qcolor="violet" type="button">Violet</button>
+            </div>
+          </div>
+          <div id="quotesList" class="cards-stack"></div>
+        </section>
+
+        <!-- VIEW 3: VOCABULARY & FLASHCARDS -->
+        <section id="view-vocab" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h1 class="section-title">ব্যক্তিগত শব্দকোষ · Vocabulary Studio</h1>
+              <p class="section-sub">English ↔ Bengali word lookup, saved meanings, and spaced-repetition flashcards.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button id="openLookupModalBtn" class="btn btn-ghost btn-sm" type="button">
+                <span data-icon="search"></span> Lookup Word
+              </button>
+              <button id="startFlashcardsBtn" class="btn btn-gold btn-sm" type="button">
+                <span data-icon="cards"></span> Flashcards Review
+              </button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="chip-row" id="vocabLangFilters">
+              <button class="chip active" data-vlang="all" type="button">All Words</button>
+              <button class="chip" data-vlang="en" type="button">English</button>
+              <button class="chip" data-vlang="bn" type="button">বাংলা (Bengali)</button>
+              <button class="chip" data-vlang="due" type="button">Needs Review</button>
+            </div>
+          </div>
+
+          <div id="vocabList" class="cards-stack"></div>
+        </section>
+
+        <!-- VIEW 4: READING STATS & GOALS -->
+        <section id="view-stats" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h1 class="section-title">পড়ার অগ্রগতি · Reading Analytics</h1>
+              <p class="section-sub">Track daily goals, streaks, and reading rhythm across all devices.</p>
+            </div>
+            <button id="editGoalBtn" class="btn btn-ghost btn-sm" type="button">Edit Daily Goal</button>
+          </div>
+          <div id="statsContainer"></div>
+        </section>
+
+        <!-- VIEW 5: FULL BACKUP & OFFLINE PWA CENTER -->
+        <section id="view-backup" class="view-panel">
+          <div class="section-header">
+            <div>
+              <h1 class="section-title">ব্যাকআপ ও অফলাইন কেন্দ্র · Backup &amp; Offline</h1>
+              <p class="section-sub">Full ZIP archives including actual PDFs, annotations, progress, and Service Worker diagnostics.</p>
+            </div>
+          </div>
+
+          <div class="cards-stack">
+            <div class="editorial-card">
+              <div class="eyebrow">Complete Library ZIP Archive (v2)</div>
+              <h3 style="margin:0;font-family:var(--font-serif);">Full Library Backup &amp; Restore</h3>
+              <p style="margin:0;font-size:0.86rem;color:var(--text-secondary);line-height:1.5;">
+                Exports every stored PDF, Markdown &amp; TXT document binary, geometric annotations, bookmarks, vocabulary, collections, reading stats, and settings into a versioned <code>.zip</code> file.
+              </p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button id="exportFullZipBtn" class="btn btn-primary" type="button">
+                  <span data-icon="archive"></span> Export Full ZIP Backup
+                </button>
+                <button id="importFullZipBtn" class="btn btn-ghost" type="button">
+                  <span data-icon="upload"></span> Restore from ZIP
+                </button>
+                <input id="zipRestoreInput" type="file" accept=".zip,application/zip" class="hidden">
+              </div>
+              <div id="backupProgressText" style="font-size:0.8rem;color:var(--accent-gold);"></div>
+            </div>
+
+            <div class="editorial-card">
+              <div class="eyebrow">PWA Offline Engine Status</div>
+              <h3 style="margin:0;font-family:var(--font-serif);">Service Worker &amp; Local Cache</h3>
+              <div id="pwaDiagnosticsBox" style="font-size:0.84rem;color:var(--text-secondary);line-height:1.6;"></div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button id="cacheOfflineEngineBtn" class="btn btn-gold btn-sm" type="button">
+                  <span data-icon="download"></span> Pre-cache PDF &amp; ZIP Engines
+                </button>
+                <button id="requestPersistStorageBtn" class="btn btn-ghost btn-sm" type="button">
+                  Request Persistent Storage
+                </button>
+              </div>
+            </div>
+
+            <div class="editorial-card">
+              <div class="eyebrow">Quick Notes Snapshot</div>
+              <h3 style="margin:0;font-family:var(--font-serif);">Export Quotes &amp; Dictionary (Markdown / JSON)</h3>
+              <p style="margin:0;font-size:0.85rem;color:var(--text-secondary);line-height:1.5;">
+                Download all your saved quotes and personal notes as a clean Markdown reading journal.
+              </p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button id="exportQuotesMdBtn" class="btn btn-ghost btn-sm" type="button">Export Quotes (.md)</button>
+                <button id="resetDemoBooksBtn" class="btn btn-ghost btn-sm" type="button">Restore Starter Books</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Mobile Bottom Navigation -->
+    <nav class="mobile-nav" aria-label="Mobile navigation">
+      <button class="mnav-btn active" data-nav="library" type="button">
+        <span data-icon="books"></span><span>সংগ্রহ</span>
+      </button>
+      <button class="mnav-btn" data-nav="quotes" type="button">
+        <span data-icon="quote"></span><span>উদ্ধৃতি</span>
+      </button>
+      <button class="mnav-btn" data-nav="vocab" type="button">
+        <span data-icon="dictionary"></span><span>শব্দকোষ</span>
+      </button>
+      <button class="mnav-btn" data-nav="stats" type="button">
+        <span data-icon="stats"></span><span>অগ্রগতি</span>
+      </button>
+      <button class="mnav-btn" data-nav="backup" type="button">
+        <span data-icon="archive"></span><span>ব্যাকআপ</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- =========================================================
+       IMMERSIVE READER OVERLAY
+       ========================================================= -->
+  <div id="readerOverlay" class="reader-overlay hidden" role="region" aria-label="Document Reader">
+    <!-- Top Chrome -->
+    <header id="readerTopbar" class="reader-topbar">
+      <button id="closeReaderBtn" class="icon-btn" type="button" title="Back to Library">
+        <span data-icon="arrowLeft"></span>
+      </button>
+      <div class="reader-doc-info">
+        <div id="readerDocTitle" class="reader-doc-title">Document</div>
+        <div id="readerDocSub" class="reader-doc-sub">Page 1 of 1</div>
+      </div>
+      <div class="reader-tools">
+        <button id="readerQuickThemeBtn" class="icon-btn" type="button" title="Quick Day / Sepia / Twilight / Night">
+          <span data-icon="sun"></span>
+        </button>
+        <button id="readerBookmarkBtn" class="icon-btn" type="button" title="Bookmark Current Page">
+          <span data-icon="bookmark"></span>
+        </button>
+        <button id="readerSearchBtn" class="icon-btn" type="button" title="Search in Document">
+          <span data-icon="search"></span>
+        </button>
+        <button id="readerTtsBtn" class="icon-btn" type="button" title="Bilingual Text-to-Speech">
+          <span data-icon="headphones"></span>
+        </button>
+        <button id="readerDrawerBtn" class="icon-btn" type="button" title="Contents, Thumbnails, Quotes & Settings">
+          <span data-icon="sliders"></span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Reader Viewport -->
+    <div id="readerViewport" class="reader-viewport">
+      <div id="readerStage" class="reader-stage"></div>
+    </div>
+
+    <!-- Floating Quick Controls (Horizontal Pan Lock, Touch Lock, OCR) -->
+    <div id="floatingRail" class="floating-rail">
+      <button id="ocrPageFloatBtn" class="float-pill hidden" type="button" title="Run OCR (English + Bengali) on this scanned PDF page">
+        <span data-icon="scan"></span> OCR Page
+      </button>
+      <button id="panLockBtn" class="float-pill" type="button" title="Lock horizontal movement when zoomed">
+        <span data-icon="panLock"></span> <span id="panLockLabel">|↔| Lock</span>
+      </button>
+      <button id="screenLockBtn" class="float-pill" type="button" title="Activate accidental-touch lock shield">
+        <span data-icon="lock"></span> Screen Lock
+      </button>
+    </div>
+
+    <!-- Live TTS Floating Control Dock -->
+    <div id="ttsDock" class="tts-dock hidden">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <span id="ttsLangBadge" class="eyebrow">BILINGUAL TTS · AUTO</span>
+        <span id="ttsSleepBadge" style="font-size:0.74rem;color:var(--text-muted);"></span>
+        <button id="ttsCloseDockBtn" class="icon-btn" style="width:26px;height:26px;" type="button" title="Stop & Close TTS">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="ttsLiveText" class="tts-live-text">Ready to read…</div>
+      <div class="tts-controls-bar">
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="ttsPrevBtn" class="icon-btn" type="button" title="Previous Sentence"><span data-icon="prev"></span></button>
+          <button id="ttsPlayPauseBtn" class="btn btn-primary btn-sm" type="button"><span data-icon="play"></span> Play</button>
+          <button id="ttsNextBtn" class="icon-btn" type="button" title="Next Sentence"><span data-icon="next"></span></button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <select id="ttsRateQuick" class="select-input" style="width:auto;padding:4px 8px;font-size:0.76rem;" aria-label="Speech speed">
+            <option value="0.7">0.7x</option>
+            <option value="0.85">0.85x</option>
+            <option value="1" selected>1.0x</option>
+            <option value="1.2">1.2x</option>
+            <option value="1.5">1.5x</option>
+            <option value="1.8">1.8x</option>
+            <option value="2.2">2.2x</option>
+          </select>
+          <select id="ttsSleepQuick" class="select-input" style="width:auto;padding:4px 8px;font-size:0.76rem;" aria-label="Sleep timer">
+            <option value="0">Timer: Off</option>
+            <option value="10">10 min</option>
+            <option value="15">15 min</option>
+            <option value="30">30 min</option>
+            <option value="45">45 min</option>
+            <option value="60">60 min</option>
+          </select>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Scrubber & Zoom Chrome -->
+    <footer id="readerBottombar" class="reader-bottombar">
+      <div class="scrubber-row">
+        <button id="prevPageBtn" class="icon-btn" type="button" title="Previous Page"><span data-icon="chevronLeft"></span></button>
+        <input id="pageScrubber" type="range" min="1" max="1" value="1" aria-label="Page scrubber">
+        <button id="nextPageBtn" class="icon-btn" type="button" title="Next Page"><span data-icon="chevronRight"></span></button>
+        <span id="pageCounterPill" class="page-pill">1 / 1</span>
+      </div>
+      <div class="bottom-controls-row">
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="zoomOutBtn" class="icon-btn" type="button" title="Zoom Out"><span data-icon="zoomOut"></span></button>
+          <span id="zoomLabel" style="font-size:0.78rem;min-width:44px;text-align:center;">100%</span>
+          <button id="zoomInBtn" class="icon-btn" type="button" title="Zoom In"><span data-icon="zoomIn"></span></button>
+          <button id="zoomResetBtn" class="btn btn-ghost btn-sm" type="button" title="Fit Page">Fit</button>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="cycleModeBtn" class="btn btn-ghost btn-sm" type="button" title="Switch Reading Layout">
+            <span data-icon="layout"></span> <span id="layoutModeLabel">Horizontal</span>
+          </button>
+          <button id="exportAnnotatedPdfBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Export PDF with embedded geometric highlights">
+            <span data-icon="download"></span> Export PDF
+          </button>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Full Screen Touch Lock Shield (Hold 1.5s to unlock) -->
+    <div id="touchLockShield" class="touch-lock-shield hidden">
+      <button id="unlockHoldBtn" class="unlock-hold-btn" type="button">
+        <span id="unlockProgress" class="unlock-progress"></span>
+        <span data-icon="lock"></span>
+        <span>Touch Locked · Hold 1.5s to Unlock</span>
+      </button>
+    </div>
+  </div>
+
+  <!-- Selection Floating Context Popover -->
+  <div id="selectionPopover" class="selection-popover hidden" role="toolbar" aria-label="Text selection tools">
+    <div class="sel-row">
+      <button class="color-swatch gold" data-hl-color="gold" title="Highlight Gold" type="button"></button>
+      <button class="color-swatch mint" data-hl-color="mint" title="Highlight Mint" type="button"></button>
+      <button class="color-swatch rose" data-hl-color="rose" title="Highlight Rose" type="button"></button>
+      <button class="color-swatch sky" data-hl-color="sky" title="Highlight Sky" type="button"></button>
+      <button class="color-swatch violet" data-hl-color="violet" title="Highlight Violet" type="button"></button>
+      <button class="btn btn-ghost btn-sm" data-hl-style="underline" title="Underline" type="button"><u>U</u></button>
+      <button class="btn btn-ghost btn-sm" data-hl-style="strikethrough" title="Strikethrough" type="button"><s>S</s></button>
+    </div>
+    <div class="sel-row">
+      <button id="selNoteBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="note"></span> Note</button>
+      <button id="selCopyBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="copy"></span> Copy</button>
+      <button id="selShareBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="share"></span> Share</button>
+      <button id="selCardBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="image"></span> Card</button>
+    </div>
+    <div class="sel-row">
+      <button id="selDictBtn" class="btn btn-gold btn-sm" type="button"><span data-icon="dictionary"></span> Meaning</button>
+      <button id="selGoogleBtn" class="btn btn-ghost btn-sm" type="button">Google Meaning</button>
+      <button id="selTranslateBtn" class="btn btn-ghost btn-sm" type="button">Translate</button>
+    </div>
+  </div>
+
+  <!-- Reader Studio Slide-Over Drawer -->
+  <div id="studioDrawerBackdrop" class="studio-drawer-backdrop hidden"></div>
+  <aside id="studioDrawer" class="studio-drawer hidden" aria-label="Reader Studio">
+    <div class="drawer-head">
+      <div style="font-family:var(--font-serif);font-weight:700;font-size:1.05rem;">Reader Studio</div>
+      <button id="closeDrawerBtn" class="icon-btn" type="button"><span data-icon="close"></span></button>
+    </div>
+    <div id="drawerTabs" class="drawer-tabs">
+      <button class="dtab active" data-dtab="settings" type="button">Settings</button>
+      <button class="dtab" data-dtab="search" type="button">Search</button>
+      <button class="dtab" data-dtab="thumbs" type="button">Pages</button>
+      <button class="dtab" data-dtab="toc" type="button">TOC</button>
+      <button class="dtab" data-dtab="bookmarks" type="button">Bookmarks</button>
+      <button class="dtab" data-dtab="quotes" type="button">Quotes</button>
+      <button class="dtab" data-dtab="tts" type="button">TTS</button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Generic Dynamic Modal Container -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modalTitle" class="modal-title">Modal</h2>
+        <button id="closeModalBtn" class="icon-btn" type="button"><span data-icon="close"></span></button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+      <div id="modalFoot" class="modal-foot"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toastRack" class="toast-rack" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
