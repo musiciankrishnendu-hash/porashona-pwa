@@ -1,19 +1,22 @@
 /**
- * IndexedDB Storage Layer for পড়াশোনা (Porashona)
- * Stores: books, files (raw ArrayBuffers/text), annotations (geometric),
- * bookmarks, vocab, collections, searchIndex, stats, settings.
+ * IndexedDB Storage Layer v3 for পড়াশোনা (Porashona)
+ * Stores: books, files, annotations, edits, signatures, bookmarks, vocab,
+ * collections, searchIndex, aiChats, stats, settings.
  */
 const DB_NAME = 'PorashonaStudioDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 const STORES = [
   'books',
   'files',
   'annotations',
+  'edits',
+  'signatures',
   'bookmarks',
   'vocab',
   'collections',
   'searchIndex',
+  'aiChats',
   'stats',
   'settings'
 ];
@@ -25,12 +28,13 @@ export function openDB() {
   dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = (e) => {
-      const db = e.target.result;
+      const database = e.target.result;
       for (const name of STORES) {
-        if (!db.objectStoreNames.contains(name)) {
-          const store = db.createObjectStore(name, { keyPath: 'id' });
-          if (name === 'annotations') store.createIndex('documentId', 'documentId', { unique: false });
-          if (name === 'bookmarks') store.createIndex('documentId', 'documentId', { unique: false });
+        if (!database.objectStoreNames.contains(name)) {
+          const store = database.createObjectStore(name, { keyPath: 'id' });
+          if (name === 'annotations' || name === 'bookmarks' || name === 'edits' || name === 'aiChats') {
+            store.createIndex('documentId', 'documentId', { unique: false });
+          }
         }
       }
     };
@@ -41,9 +45,9 @@ export function openDB() {
 }
 
 async function tx(storeName, mode, fn) {
-  const db = await openDB();
+  const database = await openDB();
   return new Promise((resolve, reject) => {
-    const t = db.transaction(storeName, mode);
+    const t = database.transaction(storeName, mode);
     const store = t.objectStore(storeName);
     const req = fn(store);
     if (req && typeof req.onsuccess !== 'undefined') {
@@ -97,8 +101,6 @@ export const db = {
     });
   },
 
-  // Replace all app data in one IndexedDB transaction. If any write fails,
-  // the browser rolls the transaction back instead of leaving a half-restored library.
   async replaceAllData(data) {
     const database = await openDB();
     return new Promise((resolve, reject) => {
@@ -128,13 +130,46 @@ export const db = {
     if (navigator.storage && navigator.storage.estimate) {
       const est = await navigator.storage.estimate();
       const persisted = navigator.storage.persisted ? await navigator.storage.persisted() : false;
-      return {
-        usage: est.usage || 0,
-        quota: est.quota || 0,
-        persisted
-      };
+      return { usage: est.usage || 0, quota: est.quota || 0, persisted };
     }
     return { usage: 0, quota: 0, persisted: false };
+  },
+
+  async getDetailedStorageBreakdown() {
+    const [books, files, indexes, edits] = await Promise.all([
+      db.getAll('books'),
+      db.getAll('files'),
+      db.getAll('searchIndex'),
+      db.getAll('edits')
+    ]);
+    const fileMap = new Map(files.map((f) => [f.id, f]));
+    let totalBinaryBytes = 0;
+    const perBook = books.map((b) => {
+      const f = fileMap.get(b.id);
+      let bytes = 0;
+      if (f?.binary instanceof ArrayBuffer) bytes = f.binary.byteLength;
+      else if (f?.binary instanceof Uint8Array) bytes = f.binary.byteLength;
+      else if (Array.isArray(f?.pages)) bytes = JSON.stringify(f.pages).length;
+      totalBinaryBytes += bytes;
+      return {
+        id: b.id,
+        title: b.title,
+        format: b.format,
+        bytes,
+        offloaded: !f,
+        completed: b.totalPages > 0 && b.currentPage >= b.totalPages
+      };
+    }).sort((a, b) => b.bytes - a.bytes);
+
+    let searchCacheBytes = 0;
+    for (const idx of indexes) {
+      searchCacheBytes += JSON.stringify(idx.pages || []).length;
+    }
+    let editsBytes = 0;
+    for (const ed of edits) {
+      editsBytes += JSON.stringify(ed).length;
+    }
+    return { totalBinaryBytes, searchCacheBytes, editsBytes, indexCount: indexes.length, perBook };
   }
 };
 

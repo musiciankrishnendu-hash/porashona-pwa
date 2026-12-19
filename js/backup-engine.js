@@ -1,24 +1,28 @@
 /**
- * Complete Versioned ZIP Backup & Restore Engine for পড়াশোনা
- * Exports: manifest.json + library.json + annotations.json + vocab.json + settings-stats.json
- * AND every actual PDF / Markdown / TXT document binary stored in IndexedDB!
+ * Complete Versioned ZIP Backup & Restore Engine v3.0 for পড়াশোনা
+ * Exports & validates: manifest.json, library, annotations, edits, signatures,
+ * vocabulary, aiChats, settings/stats, AND every stored PDF/MD/TXT document binary.
+ * Backward compatible with Schema v2 archives.
  */
 import { db } from './db.js';
 import { createZipArchive, extractZipArchive } from './zip-engine.js';
 
-const BACKUP_SCHEMA_VERSION = 2;
+const BACKUP_SCHEMA_VERSION = 3;
 
 export async function exportFullLibraryZip(onProgress) {
   const report = (msg) => { if (typeof onProgress === 'function') onProgress(msg); };
 
-  report('Collecting library metadata, annotations, and settings…');
-  const [books, files, annotations, bookmarks, vocab, collections, stats, settings] = await Promise.all([
+  report('Collecting library metadata, annotations, edits, and settings…');
+  const [books, files, annotations, edits, signatures, bookmarks, vocab, collections, aiChats, stats, settings] = await Promise.all([
     db.getAll('books'),
     db.getAll('files'),
     db.getAll('annotations'),
+    db.getAll('edits'),
+    db.getAll('signatures'),
     db.getAll('bookmarks'),
     db.getAll('vocab'),
     db.getAll('collections'),
+    db.getAll('aiChats'),
     db.getAll('stats'),
     db.getAll('settings')
   ]);
@@ -51,6 +55,7 @@ export async function exportFullLibraryZip(onProgress) {
       books: books.length,
       documents: docEntriesMeta.length,
       annotations: annotations.length,
+      edits: edits.length,
       bookmarks: bookmarks.length,
       vocab: vocab.length,
       collections: collections.length
@@ -60,9 +65,9 @@ export async function exportFullLibraryZip(onProgress) {
 
   entries.push({ name: 'manifest.json', data: JSON.stringify(manifest, null, 2) });
   entries.push({ name: 'data/library.json', data: JSON.stringify({ books, bookmarks, collections }, null, 2) });
-  entries.push({ name: 'data/annotations.json', data: JSON.stringify({ annotations }, null, 2) });
+  entries.push({ name: 'data/annotations.json', data: JSON.stringify({ annotations, edits, signatures }, null, 2) });
   entries.push({ name: 'data/vocabulary.json', data: JSON.stringify({ vocab }, null, 2) });
-  entries.push({ name: 'data/settings-and-stats.json', data: JSON.stringify({ stats, settings }, null, 2) });
+  entries.push({ name: 'data/settings-and-stats.json', data: JSON.stringify({ stats, settings, aiChats }, null, 2) });
 
   report('Building ZIP archive…');
   const blob = await createZipArchive(entries);
@@ -80,20 +85,17 @@ export async function exportFullLibraryZip(onProgress) {
   return { filename, size: blob.size, manifest };
 }
 
-/**
- * Inspects & validates a ZIP backup before touching IndexedDB, returning a preview payload.
- */
 export async function inspectBackupZip(file) {
   const fileMap = await extractZipArchive(file);
   const decoder = new TextDecoder();
 
   const manifestBytes = fileMap.get('manifest.json');
-  if (!manifestBytes) {
-    throw new Error('Invalid backup archive: missing manifest.json.');
-  }
+  if (!manifestBytes) throw new Error('Invalid backup archive: missing manifest.json.');
+
   let manifest;
   try { manifest = JSON.parse(decoder.decode(manifestBytes)); }
   catch { throw new Error('Invalid backup archive: manifest.json is not valid JSON.'); }
+
   if (!manifest || !Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion < 1 || manifest.schemaVersion > BACKUP_SCHEMA_VERSION) {
     throw new Error(`Unsupported backup schema version: ${manifest?.schemaVersion ?? 'missing'}`);
   }
@@ -101,24 +103,24 @@ export async function inspectBackupZip(file) {
     throw new Error('Invalid backup archive: document manifest is missing or malformed.');
   }
 
-  const parseJson = (path, requiredShape) => {
+  const parseJson = (path, requiredKeys) => {
     const b = fileMap.get(path);
     if (!b) throw new Error(`Invalid backup archive: missing ${path}.`);
     let value;
     try { value = JSON.parse(decoder.decode(b)); }
     catch { throw new Error(`Invalid backup archive: ${path} is not valid JSON.`); }
-    for (const [key, type] of Object.entries(requiredShape)) {
-      if (!value || !Array.isArray(value[key]) || (type === 'array' && !Array.isArray(value[key]))) {
+    for (const key of requiredKeys) {
+      if (!value || !Array.isArray(value[key])) {
         throw new Error(`Invalid backup archive: ${path} has an invalid ${key} field.`);
       }
     }
     return value;
   };
 
-  const libraryData = parseJson('data/library.json', { books: 'array', bookmarks: 'array', collections: 'array' });
-  const annData = parseJson('data/annotations.json', { annotations: 'array' });
-  const vocabData = parseJson('data/vocabulary.json', { vocab: 'array' });
-  const statsData = parseJson('data/settings-and-stats.json', { stats: 'array', settings: 'array' });
+  const libraryData = parseJson('data/library.json', ['books', 'bookmarks', 'collections']);
+  const annData = parseJson('data/annotations.json', ['annotations']);
+  const vocabData = parseJson('data/vocabulary.json', ['vocab']);
+  const statsData = parseJson('data/settings-and-stats.json', ['stats', 'settings']);
 
   const seenIds = new Set();
   for (const doc of manifest.documents) {
@@ -138,21 +140,29 @@ export async function inspectBackupZip(file) {
       if (!pageData || !Array.isArray(pageData.pages)) throw new Error(`Invalid backup archive: page list missing for ${doc.id}.`);
     }
   }
+
   const checkRows = (rows, label) => {
-    for (const row of rows) if (!row || typeof row !== 'object' || Array.isArray(row) || row.id == null) {
-      throw new Error(`Invalid backup archive: ${label} contains a record without an id.`);
+    for (const row of (rows || [])) {
+      if (!row || typeof row !== 'object' || Array.isArray(row) || row.id == null) {
+        throw new Error(`Invalid backup archive: ${label} contains a record without an id.`);
+      }
     }
   };
   checkRows(libraryData.books, 'books');
   checkRows(libraryData.bookmarks, 'bookmarks');
   checkRows(libraryData.collections, 'collections');
   checkRows(annData.annotations, 'annotations');
+  checkRows(annData.edits, 'edits');
+  checkRows(annData.signatures, 'signatures');
   checkRows(vocabData.vocab, 'vocabulary');
   checkRows(statsData.stats, 'stats');
   checkRows(statsData.settings, 'settings');
+  checkRows(statsData.aiChats, 'aiChats');
+
   const documentIds = new Set(manifest.documents.map((doc) => doc.id));
   for (const book of libraryData.books) {
-    if (book.id != null && !documentIds.has(String(book.id))) {
+    // Offloaded books intentionally have no stored binary
+    if (!book.offloaded && book.id != null && !documentIds.has(String(book.id))) {
       throw new Error(`Invalid backup archive: document data is missing for book ${book.id}.`);
     }
   }
@@ -166,24 +176,22 @@ export async function inspectBackupZip(file) {
     statsData,
     summary: {
       exportedAt: manifest.exportedAt,
-      books: libraryData.books?.length || 0,
-      documents: (manifest.documents || []).filter((d) => fileMap.has(d.path)).length,
-      annotations: annData.annotations?.length || 0,
-      bookmarks: libraryData.bookmarks?.length || 0,
-      vocab: vocabData.vocab?.length || 0,
-      collections: libraryData.collections?.length || 0
+      books: libraryData.books.length,
+      documents: manifest.documents.filter((d) => fileMap.has(d.path)).length,
+      annotations: annData.annotations.length,
+      edits: (annData.edits || []).length,
+      bookmarks: libraryData.bookmarks.length,
+      vocab: vocabData.vocab.length,
+      collections: libraryData.collections.length
     }
   };
 }
 
-/**
- * Executes the validated restore in either 'merge' or 'replace' mode.
- */
 export async function applyBackupRestore(parsed, mode = 'merge', onProgress) {
   const report = (msg) => { if (typeof onProgress === 'function') onProgress(msg); };
   const decoder = new TextDecoder();
-  if (!parsed?.manifest || !parsed?.fileMap || !parsed?.libraryData || !parsed?.annData || !parsed?.vocabData || !parsed?.statsData) {
-    throw new Error('Restore stopped: backup has not passed validation. Please inspect it again.');
+  if (!parsed?.manifest || !parsed?.fileMap) {
+    throw new Error('Restore stopped: backup has not passed validation.');
   }
 
   const docs = parsed.manifest.documents || [];
@@ -198,8 +206,6 @@ export async function applyBackupRestore(parsed, mode = 'merge', onProgress) {
       const obj = JSON.parse(decoder.decode(raw));
       if (!Array.isArray(obj.pages)) throw new Error(`Restore stopped: invalid pages for ${d.id}.`);
       fileRows.push({ id: d.id, mime: d.mime || 'text/markdown', pages: obj.pages });
-    } else {
-      throw new Error(`Restore stopped: unsupported document format for ${d.id}.`);
     }
   }
 
@@ -208,9 +214,12 @@ export async function applyBackupRestore(parsed, mode = 'merge', onProgress) {
     bookmarks: parsed.libraryData.bookmarks || [],
     collections: parsed.libraryData.collections || [],
     annotations: parsed.annData.annotations || [],
+    edits: parsed.annData.edits || [],
+    signatures: parsed.annData.signatures || [],
     vocab: parsed.vocabData.vocab || [],
     stats: parsed.statsData.stats || [],
     settings: parsed.statsData.settings || [],
+    aiChats: parsed.statsData.aiChats || [],
     files: fileRows
   };
 
@@ -218,17 +227,10 @@ export async function applyBackupRestore(parsed, mode = 'merge', onProgress) {
     report('Replacing library in one protected database transaction…');
     await db.replaceAllData(payload);
   } else {
-    report('Merging books, collections, and bookmarks…');
-    await db.bulkPut('books', payload.books);
-    await db.bulkPut('bookmarks', payload.bookmarks);
-    await db.bulkPut('collections', payload.collections);
-    report('Merging annotations and vocabulary…');
-    await db.bulkPut('annotations', payload.annotations);
-    await db.bulkPut('vocab', payload.vocab);
-    report('Merging stats and preferences…');
-    await db.bulkPut('stats', payload.stats);
-    await db.bulkPut('settings', payload.settings);
-    await db.bulkPut('files', payload.files);
+    report('Merging library, annotations, edits, and files…');
+    for (const [store, rows] of Object.entries(payload)) {
+      if (rows.length) await db.bulkPut(store, rows);
+    }
   }
 
   report('Restore complete!');
@@ -259,6 +261,9 @@ export async function exportQuotesMarkdown() {
       lines.push(`> ${a.text}`);
       lines.push(`— Page ${a.page} · _${a.color}_`);
       if (a.note) lines.push(`  - **Note:** ${a.note}`);
+      for (const r of (a.replies || [])) {
+        lines.push(`  - **Reply:** ${r.text}`);
+      }
       lines.push('');
     }
   }

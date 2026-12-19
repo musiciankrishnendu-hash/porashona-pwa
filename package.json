@@ -1,8 +1,8 @@
 {
   "name": "porashona-pwa",
-  "version": "2.1.2",
+  "version": "3.0.1",
   "private": true,
-  "description": "পড়াশোনা — Offline-first Literary PDF & Bilingual Book Studio PWA",
+  "description": "পড়াশোনা v3.0 — Offline-First Literary PDF Reader, Scanner, Editor & Bilingual Study PWA",
   "scripts": {
     "fetch-vendors": "node scripts/fetch-vendors.mjs",
     "build": "node scripts/fetch-vendors.mjs"

@@ -1,10 +1,9 @@
-/* পড়াশোনা (Porashona) Service Worker v2.1.2
- * Precaches full local app shell + optional bundled /vendor/ libraries
- * Caches the app shell and explicitly reports whether local PDF engines are present.
- * Runtime CDN fallbacks require a connection and are not represented as offline-ready.
+/* পড়াশোনা (Porashona) Service Worker v3.0.1
+ * Precaches full local app shell + optional bundled /vendor/ libraries.
+ * Preserves unrelated origin caches, supports offline HEAD for /vendor/, and reports accurate offline readiness.
  */
-const SHELL_CACHE = 'porashona-shell-v2.1.2';
-const VENDOR_CACHE = 'porashona-vendor-v2.1.2';
+const SHELL_CACHE = 'porashona-shell-v3.0.1';
+const VENDOR_CACHE = 'porashona-vendor-v3.0.1';
 
 const APP_SHELL = [
   './',
@@ -26,6 +25,9 @@ const APP_SHELL = [
   './js/demo-content.js',
   './js/pdf-engine.js',
   './js/annotation-engine.js',
+  './js/pdf-editor.js',
+  './js/pdf-studio-tools.js',
+  './js/ai-assistant.js',
   './js/search-engine.js',
   './js/tts-engine.js',
   './js/vocab-engine.js',
@@ -46,7 +48,6 @@ self.addEventListener('install', (event) => {
     const shell = await caches.open(SHELL_CACHE);
     await shell.addAll(APP_SHELL);
 
-    // Precache local /vendor/ bundles if present (added by Vercel/Netlify build)
     const vendor = await caches.open(VENDOR_CACHE);
     await Promise.allSettled(
       OPTIONAL_LOCAL_VENDORS.map(async (url) => {
@@ -143,12 +144,15 @@ self.addEventListener('fetch', (event) => {
 
   const url = new URL(req.url);
 
-  // Never intercept dictionary API or external lookup links
-  if (url.hostname.includes('dictionaryapi.dev') || url.hostname.includes('google.com')) {
+  // Never intercept dictionary API, Gemini API, or external lookup links
+  if (
+    url.hostname.includes('dictionaryapi.dev') ||
+    url.hostname.includes('google.com') ||
+    url.hostname.includes('googleapis.com')
+  ) {
     return;
   }
 
-  // Vendor assets -> Cache First. CDN fallbacks are cached only after a successful fetch.
   const isVendor =
     url.pathname.includes('/vendor/') ||
     url.hostname.includes('jsdelivr.net') ||
@@ -173,13 +177,11 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin App Shell -> Cache-first with background refresh, offline fallback to index.html
   if (url.origin === self.location.origin) {
     event.respondWith((async () => {
       const cache = await caches.open(SHELL_CACHE);
       const cached = await cache.match(req, { ignoreSearch: true });
       if (cached) {
-        // Revalidate in background
         fetch(req).then((fresh) => {
           if (fresh && fresh.ok) cache.put(req, fresh.clone());
         }).catch(() => {});

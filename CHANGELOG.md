@@ -1,28 +1,28 @@
 # Changelog
 
+## 3.0.1 — Mobile footer fix, centered page viewport & full 6-tab bar
+
+- Fixed mobile bottom navigation clipping on Android Chrome by switching `.mobile-nav` from `position: fixed; bottom: 0` to an in-flow `flex-shrink: 0` footer inside the `100dvh` flex column shell.
+- Restored the **অগ্রগতি (Reading Analytics / Goals)** tab alongside **স্টুডিও (PDF Tools)** on the mobile bottom bar so all 6 views are directly accessible on phones.
+- Centered book pages both vertically and horizontally in the exact middle of the screen (`margin: auto` + fit-to-width-and-height scaling in Horizontal & 2-Page Spread modes) while preserving smooth unclipped scrolling when zoomed in.
+
+## 3.0.0 — Full PDF Studio, Rotation Engine, Exact Filename & Low-Storage Upgrade
+
+### Core Fixes
+- **Exact Book Name Preserved:** Always uses the actual imported filename as the primary book title instead of letting unrelated embedded PDF `Info.Title` metadata overwrite it. Embedded PDF metadata is displayed separately in the new **About Document** sheet. Added a monotonic `openRequestToken` so rapid taps never mix up documents.
+- **Screen Rotation & Orientation Bar:** Added an in-reader **Orientation Bar** (Portrait Lock, Landscape Lock, Auto-Rotate, Reverse Landscape, and native PDF.js **Page Rotate 0°/90°/180°/270°**) plus automatic debounced re-rendering on `window.resize` and `screen.orientation.change`.
+- **Minimal Local Storage Usage:** Added **Quick Open (0 Storage / RAM-Only)** mode, **Per-Book Binary Offload** (frees MBs while keeping cover, reading progress, bookmarks, tags, and quotes), smaller JPEG cover compression (~6–10 KB), RAM-first search indexing (opt-in disk cache), and a live **Storage Cleanup Manager**.
+
+### New Studio Features
+- **About Document Sheet:** Cover preview, READ & TTS buttons, Favorite / To Read / Have Read / Tags / Collections / Duplicate / Share / Offload / Delete actions, progress % & last read timestamp, file size, and **SHA-1 file identifier**.
+- **Distraction-Free Progress Bar:** Minimal thin reading progress bar with bookmark and quote marker dots when reader chrome is hidden.
+- **HD Document Scanner:** Rear camera & multi-photo scanner with HD B&W / Crisp Color / Original filters compiled directly into multi-page PDFs.
+- **Complete PDF Editor Overlay:** Add Text (English & Bengali), Insert Image, Handwritten `eSign` Signature Pad (with saved reusable signatures), Freehand Ink, Stamps, Permanent Redaction boxes, Voice Note pins, Undo/Redo, and flattened `pdf-lib` export.
+- **Non-Blocking Floating Sticky Notes:** Create, edit, and add threaded replies to sticky notes while keeping PDF content visible.
+- **Customizable Quick Toolbar:** Pin or remove favorite reader tools via the **Create Custom Toolbar** dialog.
+- **Go to Page Modal & Multi-Document Tabs:** Tap the page counter pill for numeric jump; switch cleanly between multiple open books.
+- **PDF Reflow Mode, Creator, Merger, Page Organizer & Forms:** Toggle PDF Reflow for resizable phone typography, create blank/lined/grid notebooks, convert Text/Markdown/HTML/Images to PDF, merge PDFs, reorganize/delete/rotate/extract pages (with Flatten Annotations & Auto-Open), fill AcroForm fields, and export PDFs to `.txt` or `.html`.
+- **AI Reading Assistant:** Summarize, Translate, Key Terms, Grammar, Smart Audio Podcast Overview, and persistent AI Chat History (100% offline extractive fallback + optional BYOK Gemini API key).
+
 ## 2.1.2 — Module path, offline HEAD & mobile UI patch
-
-- Fixed PDF.js dynamic import path in `js/vendor-loader.js` using `new URL('../vendor/...', import.meta.url)` so `/vendor/pdf.min.mjs` resolves from site root instead of `/js/vendor/`.
-- Verified both `pdf.min.mjs` and `pdf.worker.min.mjs` locally before choosing local mode, and check Cache Storage first so offline detection works reliably without a network `HEAD` request.
-- Updated `sw.js` cache namespace to `v2.1.2` and added offline `HEAD` request support for `/vendor/` assets.
-- Fixed mobile top header layout in `css/layout.css` so the search bar wraps cleanly to full width on small screens.
-- Wrapped backup restore actions in `try/catch`, reloaded restored preferences immediately into memory, and paginated search result cards (100 per batch) while keeping full occurrence counts.
-
-## 2.1.1 — Reliability patch
-
-- Restrict service-worker cache cleanup to caches owned by Porashona.
-- Verify each app-shell asset individually and report offline PDF readiness only when PDF.js and its worker are cached or bundled.
-- Return a failed cache result if any requested engine asset fails to download.
-- Make vendor bundling fail the production build when a required bundle is missing or obviously invalid.
-- Validate backup metadata, document paths, duplicate IDs, referenced document payloads, and row IDs before restore.
-- Replace mode now clears and repopulates IndexedDB in one read/write transaction so failed writes roll back.
-- Cancel superseded searches while the page index is being built; remove the silent 600-occurrence truncation.
-- Explicitly disclose that OCR assets are not bundled for offline OCR.
-
-## Validation performed
-
-- JavaScript and MJS syntax checks passed.
-- All 25 service-worker app-shell paths exist.
-- Manifest parses as JSON.
-- 108 HTML IDs checked; no duplicates.
-- No browser/device installation or real offline execution test has been performed in this environment.
+- Fixed `/vendor/pdf.min.mjs` dynamic import path, offline HEAD checks, and mobile search bar layout.

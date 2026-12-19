@@ -73,7 +73,7 @@
   position: absolute;
   left: 0; right: 0; bottom: 0;
   z-index: 75;
-  padding: 10px 16px calc(12px + var(--safe-bottom));
+  padding: 10px 14px calc(16px + var(--safe-bottom));
   background: var(--bg-glass);
   backdrop-filter: blur(14px);
   border-top: 1px solid var(--border-subtle);
@@ -118,15 +118,14 @@
   flex-wrap: wrap;
 }
 
-/* Reader Viewport Stage */
+/* Reader Viewport Stage — Always centers book vertically & horizontally without clipping zoom */
 .reader-viewport {
   flex: 1;
   position: relative;
   overflow: auto;
   display: flex;
   flex-direction: column;
-  align-items: center;
-  padding: 68px 16px 96px;
+  padding: 16px 12px;
   scroll-behavior: smooth;
   -webkit-overflow-scrolling: touch;
 }
@@ -140,16 +139,23 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 18px;
-  min-height: 100%;
-  width: 100%;
+  margin: auto;
+  min-width: min-content;
   position: relative;
+}
+
+.reader-stage.vertical-mode {
+  margin: 0 auto;
+  justify-content: flex-start;
+  padding: 58px 0 88px;
 }
 
 .reader-stage.spread-mode {
   flex-direction: row;
   justify-content: center;
-  align-items: flex-start;
+  align-items: center;
   flex-wrap: nowrap;
   gap: 12px;
 }
@@ -572,4 +578,439 @@
 [data-reader-theme="day"] .annotation-svg-layer,
 [data-reader-theme="sepia"] .annotation-svg-layer {
   mix-blend-mode: multiply;
+}
+
+/* =========================================================
+   v3.0 ADDITIONS — ORIENTATION, CUSTOM TOOLS, PDF EDITOR,
+   MINIMAL PROGRESS STRIP, FLOATING STICKY NOTE, TABS
+   ========================================================= */
+
+/* Multi-Document Tab Strip inside Reader */
+.doc-tabs-bar {
+  position: absolute;
+  top: calc(56px + var(--safe-top));
+  left: 0; right: 0;
+  z-index: 74;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  background: rgba(18, 23, 34, 0.86);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  transition: transform 0.22s ease, opacity 0.22s ease;
+}
+.doc-tabs-bar.chrome-hidden {
+  transform: translateY(-160%);
+  opacity: 0;
+  pointer-events: none;
+}
+.doc-tab-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 0.74rem;
+  max-width: 190px;
+  flex-shrink: 0;
+}
+.doc-tab-pill.active {
+  background: rgba(200, 93, 66, 0.28);
+  border-color: var(--accent-gold);
+  color: var(--text-primary);
+}
+.doc-tab-pill span.tab-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Customizable Quick Tools Bar */
+.custom-tools-strip {
+  position: absolute;
+  top: calc(58px + var(--safe-top));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 74;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-md);
+  max-width: calc(100vw - 20px);
+  overflow-x: auto;
+  transition: transform 0.22s ease, opacity 0.22s ease;
+}
+.custom-tools-strip.with-tabs {
+  top: calc(96px + var(--safe-top));
+}
+.custom-tools-strip.chrome-hidden {
+  transform: translate(-50%, -180%);
+  opacity: 0;
+  pointer-events: none;
+}
+.ctool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ctool-btn:hover { background: var(--bg-surface-2); color: var(--text-primary); }
+.ctool-btn.active {
+  background: var(--accent-primary);
+  color: #fff;
+}
+
+/* Orientation / Screen Rotation Bar */
+.orientation-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-around;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface-2);
+  border: 1px solid rgba(217, 155, 38, 0.35);
+}
+.orient-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+.orient-btn:hover { background: var(--bg-elevated); color: var(--text-primary); }
+.orient-btn.active {
+  background: rgba(217, 155, 38, 0.2);
+  color: var(--accent-gold);
+  border: 1px solid rgba(217, 155, 38, 0.45);
+}
+
+/* Minimal Distraction-Free Bottom Progress Strip (visible when chrome is hidden) */
+.minimal-progress-bar {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: calc(8px + var(--safe-bottom));
+  height: 12px;
+  z-index: 72;
+  display: flex;
+  align-items: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s;
+}
+.minimal-progress-bar.visible { opacity: 0.85; }
+.minimal-progress-track {
+  position: relative;
+  width: 100%;
+  height: 3px;
+  border-radius: 99px;
+  background: rgba(130, 140, 160, 0.28);
+}
+.minimal-progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, var(--accent-primary), var(--accent-gold));
+}
+.minimal-progress-dot {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-gold);
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.4);
+}
+
+/* Interactive PDF Editor Layer (Text, Images, Signatures, Ink, Stamps, Redactions, Audio) */
+.editor-overlay-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+}
+.editor-overlay-layer.edit-active {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+.editor-ink-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.editor-overlay-layer.ink-mode .editor-ink-canvas {
+  pointer-events: auto;
+  touch-action: none;
+}
+.editor-item {
+  position: absolute;
+  pointer-events: auto;
+  cursor: move;
+  user-select: none;
+  border: 1.5px dashed transparent;
+  border-radius: 4px;
+}
+.editor-item:hover,
+.editor-item.selected {
+  border-color: var(--accent-gold);
+  box-shadow: 0 0 0 2px rgba(217, 155, 38, 0.25);
+}
+.editor-item-text {
+  padding: 2px 5px;
+  font-family: var(--font-sans);
+  line-height: 1.3;
+  white-space: pre-wrap;
+  background: rgba(255, 255, 255, 0.72);
+  color: #141923;
+  border-radius: 3px;
+}
+.editor-item-redaction {
+  background: #0a0a0c;
+  opacity: 0.96;
+}
+.editor-item-stamp {
+  padding: 4px 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border: 2.5px solid #c83e37;
+  color: #c83e37;
+  background: rgba(255, 255, 255, 0.82);
+  border-radius: 4px;
+  transform: rotate(-7deg);
+}
+.editor-item-img img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  pointer-events: none;
+}
+.editor-item-audio {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+  border-radius: 99px;
+  background: var(--accent-primary);
+  color: #fff;
+  font-size: 0.74rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+}
+.editor-del-chip {
+  position: absolute;
+  top: -10px;
+  right: -10px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #c83e37;
+  color: #fff;
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  display: none;
+}
+.editor-item:hover .editor-del-chip,
+.editor-item.selected .editor-del-chip { display: block; }
+
+/* Non-Blocking Floating Sticky Note Composer (keeps PDF visible while editing/replying!) */
+.floating-note-panel {
+  position: fixed;
+  right: 16px;
+  bottom: calc(92px + var(--safe-bottom));
+  z-index: 92;
+  width: min(350px, calc(100vw - 24px));
+  max-height: 54dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border: 1px solid var(--accent-gold);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  overflow: hidden;
+}
+.fnote-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  background: var(--bg-surface-2);
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+.fnote-body {
+  padding: 10px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.fnote-reply {
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-surface-2);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+/* About Document Sheet & Scanner Studio */
+.about-doc-hero {
+  display: flex;
+  gap: 16px;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+.about-doc-cover {
+  width: 96px;
+  height: 132px;
+  border-radius: 10px;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: linear-gradient(150deg, #2b3a55, #141923);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-md);
+}
+.about-doc-cover img { width: 100%; height: 100%; object-fit: cover; }
+
+.about-action-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 8px;
+  margin: 12px 0;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+.about-meta-row {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  font-size: 0.83rem;
+}
+.about-meta-row .k { color: var(--text-muted); font-size: 0.74rem; margin-top: 2px; }
+.about-meta-row code { font-family: var(--font-mono); font-size: 0.72rem; word-break: break-all; color: var(--accent-gold); }
+
+/* Scanner Studio Video & Thumbnails */
+.scanner-stage {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 3 / 4;
+  max-height: 46dvh;
+  background: #0a0d14;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.scanner-stage video { width: 100%; height: 100%; object-fit: cover; }
+.scanner-guide {
+  position: absolute;
+  inset: 14px;
+  border: 2px dashed rgba(217, 155, 38, 0.75);
+  border-radius: 8px;
+  pointer-events: none;
+}
+.scanner-strip {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 8px 0;
+}
+.scanner-thumb {
+  position: relative;
+  width: 68px;
+  height: 92px;
+  border-radius: 6px;
+  overflow: hidden;
+  border: 2px solid var(--accent-gold);
+  flex-shrink: 0;
+  background: #111;
+}
+.scanner-thumb img { width: 100%; height: 100%; object-fit: cover; }
+
+/* Signature Pad */
+.sig-canvas {
+  width: 100%;
+  height: 170px;
+  background: #fff;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  touch-action: none;
+  cursor: crosshair;
+}
+
+/* AI Chat Bubbles */
+.ai-chat-log {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 36dvh;
+  overflow-y: auto;
+  margin-bottom: 10px;
+}
+.ai-bubble {
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  font-size: 0.83rem;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+.ai-bubble.user {
+  align-self: flex-end;
+  background: rgba(200, 93, 66, 0.25);
+  border: 1px solid rgba(200, 93, 66, 0.45);
+  max-width: 88%;
+}
+.ai-bubble.assistant {
+  align-self: flex-start;
+  background: var(--bg-surface-2);
+  border: 1px solid var(--border-subtle);
+  max-width: 96%;
+}
+
+/* Offloaded Badge */
+.book-offload-tag {
+  position: absolute;
+  bottom: 10px;
+  left: 10px;
+  z-index: 3;
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: rgba(200, 93, 66, 0.9);
+  color: #fff;
 }

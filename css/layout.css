@@ -501,30 +501,42 @@
 }
 .books-grid.list-mode .book-card-body { padding: 0; }
 
-/* Bottom Mobile Navigation */
+/* Bottom Mobile Navigation (In-flow Flex Footer — never clipped on Android Chrome) */
 .mobile-nav {
   display: none;
-  position: fixed;
-  left: 0; right: 0; bottom: 0;
-  height: calc(var(--bottom-nav-height) + var(--safe-bottom));
-  padding-bottom: var(--safe-bottom);
-  background: var(--bg-glass);
-  backdrop-filter: blur(14px);
+  position: relative;
+  flex-shrink: 0;
+  width: 100%;
+  min-height: 62px;
+  padding: 7px 4px calc(10px + var(--safe-bottom));
+  background: var(--bg-surface);
   border-top: 1px solid var(--border-subtle);
   z-index: 30;
   justify-content: space-around;
   align-items: center;
+  gap: 2px;
 }
 
 .mnav-btn {
+  flex: 1;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   align-items: center;
+  justify-content: center;
   gap: 3px;
-  font-size: 0.68rem;
+  font-size: 0.64rem;
+  line-height: 1.2;
   color: var(--text-muted);
-  padding: 6px 10px;
-  border-radius: var(--radius-sm);
+  padding: 4px 2px;
+  border-radius: var(--radius-xs);
+  white-space: nowrap;
+}
+
+.mnav-btn svg {
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
 }
 
 .mnav-btn.active {
@@ -614,6 +626,8 @@
 
 /* Responsive Breakpoints */
 @media (max-width: 860px) {
+  .app-shell { flex-direction: column; }
+  .main-workspace { flex: 1; min-height: 0; }
   .side-rail { display: none; }
   .mobile-brand { display: flex; }
   .mobile-nav { display: flex; }
@@ -627,7 +641,7 @@
     flex: 1 0 100%;
     max-width: 100%;
   }
-  .view-scroll { padding: 16px 14px calc(var(--bottom-nav-height) + 26px + var(--safe-bottom)); }
+  .view-scroll { padding: 16px 14px 24px; }
   .books-grid { grid-template-columns: repeat(auto-fill, minmax(146px, 1fr)); gap: 12px; }
   .cards-stack { grid-template-columns: 1fr; }
 }

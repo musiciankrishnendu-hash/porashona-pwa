@@ -1,7 +1,9 @@
 /**
- * Advanced PDF & Reflowable Document Rendering Engine for পড়াশোনা
- * Supports: Horizontal single-page, Two-page spread, Virtualized Continuous vertical scroll,
- * Password-protected PDFs, Margin crop, High-DPI canvas + PDF.js text layer, Thumbnails & TOC.
+ * Advanced PDF & Reflowable Document Rendering Engine v3.0 for পড়াশোনা
+ * - Supports 0°/90°/180°/270° native PDF.js page rotation & auto-resize
+ * - Lightweight compressed covers (~6-10 KB) to minimize local storage
+ * - SHA-1 document fingerprint via Web Crypto API
+ * - Horizontal, Two-Page Spread, Virtualized Vertical Scroll & PDF Reflow extraction
  */
 import { loadPdfJs } from './vendor-loader.js';
 
@@ -11,6 +13,19 @@ export function escapeHtml(str = '') {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
+}
+
+export async function computeSha1Hex(arrayBufferOrString) {
+  try {
+    const bytes = typeof arrayBufferOrString === 'string'
+      ? new TextEncoder().encode(arrayBufferOrString)
+      : new Uint8Array(arrayBufferOrString);
+    if (crypto?.subtle?.digest) {
+      const digest = await crypto.subtle.digest('SHA-1', bytes);
+      return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {}
+  return '';
 }
 
 export function paginatePlainText(text, charsPerPage = 2400) {
@@ -31,10 +46,6 @@ export function paginatePlainText(text, charsPerPage = 2400) {
   return pages.length ? pages : [''];
 }
 
-/**
- * Render Markdown / TXT page into clean literary HTML with sentence-level spans
- * so live TTS highlighting and geometric annotations both work seamlessly.
- */
 export function renderReflowHtml(rawText, highlightQuery = null) {
   const lines = String(rawText || '').split('\n');
   let html = '';
@@ -43,7 +54,6 @@ export function renderReflowHtml(rawText, highlightQuery = null) {
   let sentenceCounter = 0;
 
   const wrapSentences = (text) => {
-    // Split sentences preserving Bengali danda (।) and English punctuation
     const parts = text.match(/[^.!?।]+[.!?।]*\s*/g) || [text];
     return parts.map((seg) => {
       const idx = sentenceCounter++;
@@ -168,11 +178,13 @@ export class PdfDocumentController {
     try {
       const m = await this.pdfDoc.getMetadata();
       return {
-        title: m?.info?.Title || '',
-        author: m?.info?.Author || ''
+        title: (m?.info?.Title || '').trim(),
+        author: (m?.info?.Author || '').trim(),
+        subject: (m?.info?.Subject || '').trim(),
+        keywords: (m?.info?.Keywords || '').trim()
       };
     } catch {
-      return { title: '', author: '' };
+      return { title: '', author: '', subject: '', keywords: '' };
     }
   }
 
@@ -211,7 +223,8 @@ export class PdfDocumentController {
     const doc = await pdfjs.getDocument({ data: new Uint8Array(arrayBuffer).slice() }).promise;
     try {
       const page = await doc.getPage(1);
-      const vp = page.getViewport({ scale: 0.45 });
+      // Lightweight cover (~6-10 KB) to minimize local storage usage
+      const vp = page.getViewport({ scale: 0.28 });
       const canvas = document.createElement('canvas');
       canvas.width = Math.max(1, Math.floor(vp.width));
       canvas.height = Math.max(1, Math.floor(vp.height));
@@ -219,13 +232,14 @@ export class PdfDocumentController {
       await page.render({ canvasContext: ctx, viewport: vp }).promise;
       const meta = await doc.getMetadata().catch(() => ({}));
       const numPages = doc.numPages;
-      const url = canvas.toDataURL('image/jpeg', 0.72);
+      const url = canvas.toDataURL('image/jpeg', 0.55);
       await doc.destroy();
       return {
         coverUrl: url,
         numPages,
-        title: meta?.info?.Title || '',
-        author: meta?.info?.Author || ''
+        title: (meta?.info?.Title || '').trim(),
+        author: (meta?.info?.Author || '').trim(),
+        subject: (meta?.info?.Subject || '').trim()
       };
     } catch (err) {
       await doc.destroy().catch(() => {});
@@ -267,14 +281,14 @@ export class PdfDocumentController {
     this.pageTextCache.set(pageNum, text);
   }
 
-  /**
-   * Renders a PDF page canvas + accurate selectable PDF.js text layer + independent SVG annotation layer.
-   */
   async renderPageIntoFrame(frameEl, pageNum, opts = {}) {
     if (!this.pdfDoc) return { textLength: 0 };
     const {
       zoom = 1,
+      rotation = 0,
       containerWidth = 760,
+      containerHeight = 0,
+      fitBothAxes = false,
       marginCrop = false,
       invertPdf = true,
       onRendered = null
@@ -285,11 +299,14 @@ export class PdfDocumentController {
     }
 
     const page = await this.pdfDoc.getPage(pageNum);
-    const baseVp = page.getViewport({ scale: 1 });
+    const totalRotation = ((page.rotate || 0) + (rotation || 0)) % 360;
+    const baseVp = page.getViewport({ scale: 1, rotation: totalRotation });
     const cropFactor = marginCrop ? 1.12 : 1;
-    const fitScale = Math.max(0.45, Math.min(2.6, (containerWidth - 24) / baseVp.width));
+    const widthScale = (containerWidth - 16) / baseVp.width;
+    const heightScale = (fitBothAxes && containerHeight > 120) ? ((containerHeight - 28) / baseVp.height) : widthScale;
+    const fitScale = Math.max(0.35, Math.min(2.6, fitBothAxes ? Math.min(widthScale, heightScale) : widthScale));
     const scale = fitScale * zoom * cropFactor;
-    const viewport = page.getViewport({ scale });
+    const viewport = page.getViewport({ scale, rotation: totalRotation });
     const dpr = Math.min(window.devicePixelRatio || 1, 2.2);
 
     frameEl.dataset.page = String(pageNum);
@@ -320,7 +337,11 @@ export class PdfDocumentController {
     textLayer.style.width = `${Math.floor(viewport.width)}px`;
     textLayer.style.height = `${Math.floor(viewport.height)}px`;
 
-    frameEl.append(canvas, annSvg, searchSvg, textLayer);
+    const editorLayer = document.createElement('div');
+    editorLayer.className = 'editor-overlay-layer';
+    editorLayer.dataset.page = String(pageNum);
+
+    frameEl.append(canvas, annSvg, searchSvg, textLayer, editorLayer);
 
     const ctx = canvas.getContext('2d', { alpha: false });
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -336,7 +357,6 @@ export class PdfDocumentController {
       this.renderTasks.delete(pageNum);
     }
 
-    // Build accurate PDF.js text layer for native multi-line selection & geometric highlights
     const textContent = await page.getTextContent();
     let totalChars = 0;
     const frag = document.createDocumentFragment();
@@ -353,8 +373,7 @@ export class PdfDocumentController {
       span.style.top = `${tx[5] - fontHeight}px`;
       span.style.fontSize = `${Math.max(6, fontHeight)}px`;
       if (item.width && item.str.length) {
-        const targetWidth = item.width * scale;
-        span.style.width = `${targetWidth}px`;
+        span.style.width = `${item.width * scale}px`;
         span.style.display = 'inline-block';
       }
       if (Math.abs(angle) > 0.01) {
@@ -372,11 +391,6 @@ export class PdfDocumentController {
     return { textLength: totalChars, canvas };
   }
 
-  /**
-   * Virtualized Continuous Vertical Scroll Mode:
-   * Creates lightweight page placeholders and only renders canvases within viewport margin,
-   * recycling far-away pages to stay fast on 300+ page books.
-   */
   async setupVirtualizedScroll(stageEl, viewportEl, opts = {}) {
     this.disconnectObserver();
     if (!this.pdfDoc) return;
@@ -384,7 +398,8 @@ export class PdfDocumentController {
     stageEl.innerHTML = '';
 
     const firstPage = await this.pdfDoc.getPage(1);
-    const vp1 = firstPage.getViewport({ scale: 1 });
+    const totalRotation = ((firstPage.rotate || 0) + (opts.rotation || 0)) % 360;
+    const vp1 = firstPage.getViewport({ scale: 1, rotation: totalRotation });
     const estWidth = Math.min(viewportEl.clientWidth - 28, 860) * (opts.zoom || 1);
     const estHeight = Math.floor(estWidth * (vp1.height / vp1.width));
 
@@ -410,7 +425,6 @@ export class PdfDocumentController {
             opts.onVisiblePageChange(p);
           }
         } else if (Math.abs(p - (opts.getCurrentPage ? opts.getCurrentPage() : p)) > 4) {
-          // Recycle far canvases to preserve memory on Android Chrome
           if (frame.querySelector('canvas.pdf-canvas')) {
             frame.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--reader-paper-muted);font-size:0.85rem;">Page ${p}</div>`;
             this.renderedPages.delete(p);
@@ -429,7 +443,7 @@ export class PdfDocumentController {
   async renderThumbnail(canvasEl, pageNum) {
     if (!this.pdfDoc) return;
     const page = await this.pdfDoc.getPage(pageNum);
-    const vp = page.getViewport({ scale: 0.28 });
+    const vp = page.getViewport({ scale: 0.25 });
     canvasEl.width = Math.floor(vp.width);
     canvasEl.height = Math.floor(vp.height);
     const ctx = canvasEl.getContext('2d', { alpha: false });

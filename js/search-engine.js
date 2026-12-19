@@ -1,8 +1,7 @@
 /**
- * Indexed Full-Text Search Engine & Optional OCR (English + Bengali) for পড়াশোনা
- * Builds and persists a reusable per-document page text index in IndexedDB,
- * cancels obsolete searches via monotonic tokens, supports Case-Sensitive & Whole-Word,
- * returns exact occurrence counts, sentence snippets, and highlights on-page spans.
+ * Indexed Full-Text Search Engine & Optional OCR (English + Bengali) v3.0
+ * Keeps page text indexes in memory by default to save IndexedDB storage space;
+ * supports cancellable indexing, full occurrence counts, Case-Sensitive & Whole-Word, and Tesseract OCR.
  */
 import { db } from './db.js';
 import { loadTesseract } from './vendor-loader.js';
@@ -14,7 +13,8 @@ function escapeRegex(s) {
 export class DocumentSearchEngine {
   constructor() {
     this.activeToken = 0;
-    this.indexCache = new Map(); // docId -> [{ page, text }]
+    this.indexCache = new Map(); // docId -> [{ page, text }] in RAM
+    this.persistToDisk = false;  // Low-storage default: keep index in RAM
     this.lastResults = [];
     this.activeMatchIndex = -1;
   }
@@ -24,10 +24,12 @@ export class DocumentSearchEngine {
       return this.indexCache.get(book.id);
     }
 
-    const stored = await db.get('searchIndex', book.id);
-    if (stored && Array.isArray(stored.pages) && stored.pages.length === book.totalPages) {
-      this.indexCache.set(book.id, stored.pages);
-      return stored.pages;
+    if (this.persistToDisk) {
+      const stored = await db.get('searchIndex', book.id);
+      if (stored && Array.isArray(stored.pages) && stored.pages.length === book.totalPages) {
+        this.indexCache.set(book.id, stored.pages);
+        return stored.pages;
+      }
     }
 
     const pages = [];
@@ -42,7 +44,9 @@ export class DocumentSearchEngine {
     }
 
     this.indexCache.set(book.id, pages);
-    await db.put('searchIndex', { id: book.id, pages, updatedAt: Date.now() });
+    if (this.persistToDisk) {
+      await db.put('searchIndex', { id: book.id, pages, updatedAt: Date.now() });
+    }
     return pages;
   }
 
@@ -52,7 +56,9 @@ export class DocumentSearchEngine {
       const entry = cached.find((x) => x.page === pageNum);
       if (entry) entry.text = text;
       else cached.push({ page: pageNum, text });
-      await db.put('searchIndex', { id: docId, pages: cached, updatedAt: Date.now() });
+      if (this.persistToDisk) {
+        await db.put('searchIndex', { id: docId, pages: cached, updatedAt: Date.now() });
+      }
     }
   }
 
@@ -65,7 +71,6 @@ export class DocumentSearchEngine {
   buildRegex(query, { caseSensitive = false, wholeWord = false } = {}) {
     const escaped = escapeRegex(query.trim());
     if (!escaped) return null;
-    // Unicode-friendly word boundaries (works better for Bengali + English than ASCII \b alone)
     const pattern = wholeWord
       ? `(?<![\\p{L}\\p{N}_])${escaped}(?![\\p{L}\\p{N}_])`
       : escaped;
@@ -148,9 +153,6 @@ export class DocumentSearchEngine {
     });
   }
 
-  /**
-   * Optional OCR for scanned image-only PDF pages using Tesseract.js (English + Bengali).
-   */
   async runOcrOnCanvas(canvas, onStatus) {
     if (typeof onStatus === 'function') onStatus('Loading OCR engine…');
     const Tesseract = await loadTesseract();
