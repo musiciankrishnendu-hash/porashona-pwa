@@ -1,5 +1,28 @@
 {
-  "builtAt": null,
-  "assets": [],
-  "note": "Run `npm run build` or deploy to Vercel/Netlify to bundle PDF.js, pdf-lib, and JSZip locally into /vendor/."
+  "builtAt": "2026-12-21T07:34:04.892Z",
+  "assets": [
+    {
+      "name": "pdf.min.mjs",
+      "version": "pdfjs-dist@4.10.38",
+      "bundled": false
+    },
+    {
+      "name": "pdf.worker.min.mjs",
+      "version": "pdfjs-dist@4.10.38",
+      "bundled": false
+    },
+    {
+      "name": "pdf-lib.min.js",
+      "version": "@cantoo/pdf-lib@2.11.1",
+      "bundled": false
+    },
+    {
+      "name": "jszip.min.js",
+      "version": "jszip@3.10.1",
+      "bundled": true,
+      "bytes": 97630,
+      "sha256": "acc7e41455a80765b5fd9c7ee1b8078a6d160bbbca455aeae854de65c947d59e",
+      "pinned": true
+    }
+  ]
 }

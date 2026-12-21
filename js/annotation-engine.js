@@ -1,22 +1,95 @@
 /**
- * Geometric Annotation Engine for পড়াশোনা
- * Captures Range.getClientRects() into normalized page-relative rectangles (0..1),
- * renders them onto an independent SVG layer so highlights survive zooming, resizing,
- * multi-column wrapping, and reopening.
- * Also supports pdf-lib annotated PDF export and high-DPI Quote Card PNG rendering.
+ * Geometric Annotation Engine v3.1 for পড়াশোনা
+ * - Stores canonical unrotated (0°) normalized page-relative rectangles (0..1)
+ * - Transforms rectangles accurately for 0°/90°/180°/270° page rotation so highlights NEVER drift
+ * - Filters out degenerate/giant bounding rects from broken PDF font spans (eliminates false yellow marks!)
+ * - Supports pdf-lib export and high-DPI Quote Card PNG rendering
  */
 import { loadPdfLib } from './vendor-loader.js';
 
 export const COLOR_PALETTE = {
-  gold:   { fill: 'rgba(242, 198, 73, 0.44)',  stroke: '#d99b26', rgb: [0.95, 0.78, 0.29], label: 'Gold' },
-  mint:   { fill: 'rgba(88, 196, 148, 0.40)',  stroke: '#3ea87b', rgb: [0.35, 0.77, 0.58], label: 'Mint' },
-  rose:   { fill: 'rgba(232, 114, 144, 0.40)', stroke: '#d95d7e', rgb: [0.91, 0.45, 0.56], label: 'Rose' },
-  sky:    { fill: 'rgba(96, 174, 232, 0.40)',  stroke: '#4794d4', rgb: [0.38, 0.68, 0.91], label: 'Sky' },
-  violet: { fill: 'rgba(168, 134, 236, 0.40)', stroke: '#9370db', rgb: [0.66, 0.53, 0.93], label: 'Violet' }
+  gold:   { fill: 'rgba(242, 198, 73, 0.42)',  stroke: '#d99b26', rgb: [0.95, 0.78, 0.29], label: 'Gold' },
+  mint:   { fill: 'rgba(88, 196, 148, 0.38)',  stroke: '#3ea87b', rgb: [0.35, 0.77, 0.58], label: 'Mint' },
+  rose:   { fill: 'rgba(232, 114, 144, 0.38)', stroke: '#d95d7e', rgb: [0.91, 0.45, 0.56], label: 'Rose' },
+  sky:    { fill: 'rgba(96, 174, 232, 0.38)',  stroke: '#4794d4', rgb: [0.38, 0.68, 0.91], label: 'Sky' },
+  violet: { fill: 'rgba(168, 134, 236, 0.38)', stroke: '#9370db', rgb: [0.66, 0.53, 0.93], label: 'Violet' }
 };
 
+function normRot(deg = 0) {
+  return ((Number(deg) || 0) % 360 + 360) % 360;
+}
+
 /**
- * Converts active DOM text selection within a page container into normalized (0..1) rectangles.
+ * Convert a rectangle in display coordinates (at `rotation` degrees clockwise)
+ * back into canonical 0° unrotated page coordinates.
+ */
+export function unrotateRect(r, rotation = 0) {
+  const rot = normRot(rotation);
+  if (rot === 0) return { ...r };
+  if (rot === 90) {
+    // Forward 90° CW: (x0, y0) -> (1 - y0 - h0, x0) with w'=h0, h'=w0
+    return {
+      x: Number(r.y.toFixed(5)),
+      y: Number(Math.max(0, 1 - r.x - r.width).toFixed(5)),
+      width: Number(r.height.toFixed(5)),
+      height: Number(r.width.toFixed(5))
+    };
+  }
+  if (rot === 180) {
+    return {
+      x: Number(Math.max(0, 1 - r.x - r.width).toFixed(5)),
+      y: Number(Math.max(0, 1 - r.y - r.height).toFixed(5)),
+      width: Number(r.width.toFixed(5)),
+      height: Number(r.height.toFixed(5))
+    };
+  }
+  if (rot === 270) {
+    return {
+      x: Number(Math.max(0, 1 - r.y - r.height).toFixed(5)),
+      y: Number(r.x.toFixed(5)),
+      width: Number(r.height.toFixed(5)),
+      height: Number(r.width.toFixed(5))
+    };
+  }
+  return { ...r };
+}
+
+/**
+ * Convert a canonical 0° rectangle into display coordinates for `rotation` degrees clockwise.
+ */
+export function rotateRect(r, rotation = 0) {
+  const rot = normRot(rotation);
+  if (rot === 0) return { ...r };
+  if (rot === 90) {
+    return {
+      x: Number(Math.max(0, 1 - r.y - r.height).toFixed(5)),
+      y: Number(r.x.toFixed(5)),
+      width: Number(r.height.toFixed(5)),
+      height: Number(r.width.toFixed(5))
+    };
+  }
+  if (rot === 180) {
+    return {
+      x: Number(Math.max(0, 1 - r.x - r.width).toFixed(5)),
+      y: Number(Math.max(0, 1 - r.y - r.height).toFixed(5)),
+      width: Number(r.width.toFixed(5)),
+      height: Number(r.height.toFixed(5))
+    };
+  }
+  if (rot === 270) {
+    return {
+      x: Number(r.y.toFixed(5)),
+      y: Number(Math.max(0, 1 - r.x - r.width).toFixed(5)),
+      width: Number(r.height.toFixed(5)),
+      height: Number(r.width.toFixed(5))
+    };
+  }
+  return { ...r };
+}
+
+/**
+ * Captures active DOM text selection within a page container into canonical 0° normalized (0..1) rectangles.
+ * Automatically discards degenerate/giant stray rects that cause false yellow marks.
  */
 export function captureSelectionGeometry(selection, pageEl) {
   if (!selection || selection.rangeCount === 0 || !pageEl) return null;
@@ -27,8 +100,11 @@ export function captureSelectionGeometry(selection, pageEl) {
   const pageRect = pageEl.getBoundingClientRect();
   if (pageRect.width < 10 || pageRect.height < 10) return null;
 
-  const rawRects = Array.from(range.getClientRects())
-    .filter((r) => r.width > 1.5 && r.height > 2)
+  const pageRot = normRot(pageEl.dataset.rotation || 0);
+  const isSideways = pageRot === 90 || pageRot === 270;
+
+  const rawDisplayRects = Array.from(range.getClientRects())
+    .filter((r) => r.width > 1.5 && r.height > 1.5)
     .map((r) => {
       const x1 = Math.max(0, Math.min(1, (r.left - pageRect.left) / pageRect.width));
       const y1 = Math.max(0, Math.min(1, (r.top - pageRect.top) / pageRect.height));
@@ -41,17 +117,29 @@ export function captureSelectionGeometry(selection, pageEl) {
         height: Number(Math.max(0, y2 - y1).toFixed(5))
       };
     })
-    .filter((r) => r.width > 0.002 && r.height > 0.002);
+    .filter((r) => {
+      if (r.width <= 0.002 || r.height <= 0.002) return false;
+      // Reject phantom giant box covering > 35% of the page from container/wrapper Range rects
+      if (r.width * r.height > 0.35) return false;
+      // Reject stray thin-line thickness anomalies on single-line spans (> 20% of page in line-thickness axis)
+      const lineThickness = isSideways ? r.width : r.height;
+      if (lineThickness > 0.16 && text.length < 180) return false;
+      return true;
+    });
 
-  // Merge overlapping/adjacent rectangles on the same horizontal visual line
+  if (!rawDisplayRects.length) return null;
+
+  // Convert display rects -> canonical 0° rects, then merge adjacent segments on the same canonical line
+  const canonicalRects = rawDisplayRects.map((r) => unrotateRect(r, pageRot));
+  canonicalRects.sort((a, b) => (Math.abs(a.y - b.y) < 0.008 ? a.x - b.x : a.y - b.y));
+
   const merged = [];
-  rawRects.sort((a, b) => (Math.abs(a.y - b.y) < 0.008 ? a.x - b.x : a.y - b.y));
-  for (const r of rawRects) {
+  for (const r of canonicalRects) {
     const prev = merged[merged.length - 1];
     if (
       prev &&
       Math.abs(prev.y - r.y) < Math.max(prev.height, r.height) * 0.45 &&
-      r.x <= prev.x + prev.width + 0.015
+      r.x <= prev.x + prev.width + 0.018
     ) {
       const right = Math.max(prev.x + prev.width, r.x + r.width);
       const bottom = Math.max(prev.y + prev.height, r.y + r.height);
@@ -72,8 +160,8 @@ export function captureSelectionGeometry(selection, pageEl) {
 }
 
 /**
- * Renders all geometric annotations for a page onto its dedicated SVG overlay.
- * ViewBox is 0..1000 x 0..1000 so normalized (0..1) coordinates map cleanly at ANY zoom!
+ * Renders all geometric annotations for a page onto its dedicated SVG overlay,
+ * applying the current page rotation (`dataset.rotation`) so highlights stay locked to the exact text.
  */
 export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) {
   const svg = pageEl.querySelector('.annotation-svg-layer');
@@ -82,6 +170,7 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
 
   const ns = 'http://www.w3.org/2000/svg';
   const pageNum = Number(pageEl.dataset.page || 1);
+  const pageRot = normRot(pageEl.dataset.rotation || 0);
   const pageAnns = (annotations || []).filter((a) => Number(a.page) === pageNum);
 
   for (const ann of pageAnns) {
@@ -90,7 +179,9 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
     const group = document.createElementNS(ns, 'g');
     group.setAttribute('data-ann-id', ann.id);
 
-    for (const r of rects) {
+    const displayRects = rects.map((raw) => rotateRect(raw, pageRot));
+
+    for (const r of displayRects) {
       const x = r.x * 1000;
       const y = r.y * 1000;
       const w = r.width * 1000;
@@ -98,16 +189,21 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
 
       if (ann.type === 'underline') {
         const line = document.createElementNS(ns, 'line');
-        line.setAttribute('x1', x);
-        line.setAttribute('x2', x + w);
-        line.setAttribute('y1', y + h);
-        line.setAttribute('y2', y + h);
+        if (pageRot === 90) {
+          line.setAttribute('x1', x); line.setAttribute('x2', x);
+          line.setAttribute('y1', y); line.setAttribute('y2', y + h);
+        } else if (pageRot === 270) {
+          line.setAttribute('x1', x + w); line.setAttribute('x2', x + w);
+          line.setAttribute('y1', y); line.setAttribute('y2', y + h);
+        } else {
+          line.setAttribute('x1', x); line.setAttribute('x2', x + w);
+          line.setAttribute('y1', y + h); line.setAttribute('y2', y + h);
+        }
         line.setAttribute('stroke', style.stroke);
         line.setAttribute('stroke-width', '3.2');
         line.setAttribute('class', 'ann-hit');
         group.appendChild(line);
 
-        // Invisible click target box
         const hit = document.createElementNS(ns, 'rect');
         hit.setAttribute('x', x); hit.setAttribute('y', y);
         hit.setAttribute('width', w); hit.setAttribute('height', h);
@@ -116,10 +212,13 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
         group.appendChild(hit);
       } else if (ann.type === 'strikethrough') {
         const line = document.createElementNS(ns, 'line');
-        line.setAttribute('x1', x);
-        line.setAttribute('x2', x + w);
-        line.setAttribute('y1', y + h * 0.52);
-        line.setAttribute('y2', y + h * 0.52);
+        if (pageRot === 90 || pageRot === 270) {
+          line.setAttribute('x1', x + w * 0.5); line.setAttribute('x2', x + w * 0.5);
+          line.setAttribute('y1', y); line.setAttribute('y2', y + h);
+        } else {
+          line.setAttribute('x1', x); line.setAttribute('x2', x + w);
+          line.setAttribute('y1', y + h * 0.52); line.setAttribute('y2', y + h * 0.52);
+        }
         line.setAttribute('stroke', style.stroke);
         line.setAttribute('stroke-width', '3');
         line.setAttribute('class', 'ann-hit');
@@ -144,9 +243,8 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
       }
     }
 
-    // Sticky note indicator dot if a personal note is attached
-    if (ann.note && rects.length) {
-      const first = rects[0];
+    if (ann.note && displayRects.length) {
+      const first = displayRects[0];
       const badge = document.createElementNS(ns, 'circle');
       badge.setAttribute('cx', Math.min(990, (first.x + first.width) * 1000 + 6));
       badge.setAttribute('cy', Math.max(10, first.y * 1000));
@@ -167,9 +265,6 @@ export function renderAnnotationsOnPage(pageEl, annotations, onAnnotationClick) 
   }
 }
 
-/**
- * Exports a real PDF file with all geometric highlights/underlines/strikethroughs embedded via pdf-lib.
- */
 export async function exportAnnotatedPdf(rawPdfBuffer, annotations, filename = 'annotated.pdf') {
   const PDFLib = await loadPdfLib();
   const { PDFDocument, rgb } = PDFLib;
@@ -181,36 +276,23 @@ export async function exportAnnotatedPdf(rawPdfBuffer, annotations, filename = '
     if (pageIdx < 0 || pageIdx >= pages.length) continue;
     const page = pages[pageIdx];
     const { width: pw, height: ph } = page.getSize();
+    const intrinsicRot = normRot(page.getRotation()?.angle || 0);
     const style = COLOR_PALETTE[ann.color] || COLOR_PALETTE.gold;
     const color = rgb(style.rgb[0], style.rgb[1], style.rgb[2]);
 
-    for (const r of (ann.rectangles || [])) {
+    for (const canonRect of (ann.rectangles || [])) {
+      const r = unrotateRect(canonRect, intrinsicRot);
       const x = r.x * pw;
       const w = r.width * pw;
       const h = r.height * ph;
-      // Convert top-left normalized Y to PDF bottom-left coordinate system
       const y = ph * (1 - r.y - r.height);
 
       if (ann.type === 'underline') {
-        page.drawLine({
-          start: { x, y },
-          end: { x: x + w, y },
-          thickness: 1.5,
-          color
-        });
+        page.drawLine({ start: { x, y }, end: { x: x + w, y }, thickness: 1.5, color });
       } else if (ann.type === 'strikethrough') {
-        page.drawLine({
-          start: { x, y: y + h * 0.5 },
-          end: { x: x + w, y: y + h * 0.5 },
-          thickness: 1.4,
-          color
-        });
+        page.drawLine({ start: { x, y: y + h * 0.5 }, end: { x: x + w, y: y + h * 0.5 }, thickness: 1.4, color });
       } else {
-        page.drawRectangle({
-          x, y, width: w, height: h,
-          color,
-          opacity: 0.34
-        });
+        page.drawRectangle({ x, y, width: w, height: h, color, opacity: 0.34 });
       }
     }
   }
@@ -225,9 +307,6 @@ export async function exportAnnotatedPdf(rawPdfBuffer, annotations, filename = '
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 
-/**
- * Generates an editorial high-DPI Quote Card PNG on <canvas> with book & page attribution.
- */
 export function renderQuoteCardCanvas(canvas, { text, note = '', bookTitle = '', author = '', page = 1, color = 'gold' }) {
   const W = 1080;
   const H = 1350;
@@ -236,28 +315,23 @@ export function renderQuoteCardCanvas(canvas, { text, note = '', bookTitle = '',
   const ctx = canvas.getContext('2d');
   const accent = (COLOR_PALETTE[color] || COLOR_PALETTE.gold).stroke;
 
-  // Background gradient: deep literary indigo
   const grad = ctx.createLinearGradient(0, 0, W, H);
   grad.addColorStop(0, '#182032');
   grad.addColorStop(1, '#0e131e');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
 
-  // Subtle decorative parchment frame
   ctx.strokeStyle = 'rgba(217, 155, 38, 0.35)';
   ctx.lineWidth = 3;
   ctx.strokeRect(54, 54, W - 108, H - 108);
 
-  // Top accent bar
   ctx.fillStyle = accent;
   ctx.fillRect(108, 128, 96, 8);
 
-  // Opening typographic quote mark
   ctx.fillStyle = accent;
   ctx.font = 'bold 120px Georgia, serif';
   ctx.fillText('“', 100, 275);
 
-  // Wrap quote text cleanly (works for both Bengali and English!)
   const maxWidth = W - 216;
   const fontSize = text.length > 260 ? 36 : text.length > 140 ? 44 : 52;
   const lineHeight = fontSize * 1.52;
@@ -285,7 +359,6 @@ export function renderQuoteCardCanvas(canvas, { text, note = '', bookTitle = '',
     y += lineHeight;
   }
 
-  // Personal note block if provided
   if (note) {
     y += 26;
     ctx.fillStyle = 'rgba(251, 248, 241, 0.08)';
@@ -297,7 +370,6 @@ export function renderQuoteCardCanvas(canvas, { text, note = '', bookTitle = '',
     ctx.fillText(note.slice(0, 96), 132, y + 22);
   }
 
-  // Bottom attribution block
   ctx.strokeStyle = 'rgba(251, 248, 241, 0.16)';
   ctx.lineWidth = 2;
   ctx.beginPath();

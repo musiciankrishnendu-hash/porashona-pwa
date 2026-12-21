@@ -193,10 +193,11 @@ export class BilingualTtsEngine {
     if (!this.isPlaying) return;
     if (this.currentIndex >= this.segments.length) {
       this.isPlaying = false;
+      if (this.callbacks.onStateChange) {
+        this.callbacks.onStateChange(this.getState());
+      }
       if (this.continuousPages && typeof this.callbacks.onPageComplete === 'function') {
         this.callbacks.onPageComplete();
-      } else if (this.callbacks.onStateChange) {
-        this.callbacks.onStateChange(this.getState());
       }
       return;
     }

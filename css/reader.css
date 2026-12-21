@@ -325,13 +325,20 @@
 /* Floating Quick Controls (Pan Lock, Screen Lock, OCR Prompt, Day/Night) */
 .floating-rail {
   position: fixed;
-  right: 14px;
-  bottom: calc(96px + var(--safe-bottom));
-  z-index: 78;
+  right: 12px;
+  bottom: calc(24px + var(--safe-bottom));
+  z-index: 76;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   align-items: flex-end;
+  transition: bottom 0.22s ease;
+}
+.floating-rail.chrome-open {
+  bottom: calc(158px + var(--safe-bottom));
+}
+.floating-rail.orient-open {
+  bottom: calc(234px + var(--safe-bottom));
 }
 
 .float-pill {
@@ -633,7 +640,7 @@
 /* Customizable Quick Tools Bar */
 .custom-tools-strip {
   position: absolute;
-  top: calc(58px + var(--safe-top));
+  top: calc(66px + var(--safe-top));
   left: 50%;
   transform: translateX(-50%);
   z-index: 74;
@@ -651,7 +658,7 @@
   transition: transform 0.22s ease, opacity 0.22s ease;
 }
 .custom-tools-strip.with-tabs {
-  top: calc(96px + var(--safe-top));
+  top: calc(104px + var(--safe-top));
 }
 .custom-tools-strip.chrome-hidden {
   transform: translate(-50%, -180%);
@@ -1013,4 +1020,129 @@
   border-radius: 99px;
   background: rgba(200, 93, 66, 0.9);
   color: #fff;
+}
+
+/* =========================================================
+   v3.1 ADDITIONS — GPU ZOOM, AMBER EYE-CARE, READING RULER,
+   AUTO-SCROLL TELEPROMPTER, JUMP-BACK PILL, TAP-ZONE GUIDE
+   ========================================================= */
+.page-frame {
+  will-change: transform;
+  transform-origin: center center;
+}
+
+.amber-veil {
+  position: fixed;
+  inset: 0;
+  background: #ff9a2e;
+  mix-blend-mode: multiply;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 94;
+  transition: opacity 0.15s;
+}
+
+/* Focus Reading Ruler (Eye-Comfort Concentration Band) */
+.reading-ruler {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 44%;
+  height: 54px;
+  z-index: 73;
+  pointer-events: none;
+  border-top: 1.5px solid rgba(217, 155, 38, 0.72);
+  border-bottom: 1.5px solid rgba(217, 155, 38, 0.72);
+  background: rgba(217, 155, 38, 0.06);
+  box-shadow: 0 0 0 2000px rgba(8, 11, 18, 0.34);
+}
+.reading-ruler-handle {
+  position: absolute;
+  right: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ns-resize;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: rgba(20, 26, 38, 0.92);
+  border: 1px solid var(--accent-gold);
+  color: var(--accent-gold);
+  font-size: 0.7rem;
+  font-weight: 700;
+  user-select: none;
+}
+
+/* Hands-Free Auto-Scroll Teleprompter Dock */
+.autoscroll-dock {
+  position: fixed;
+  left: 14px;
+  bottom: calc(24px + var(--safe-bottom));
+  z-index: 77;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(217, 155, 38, 0.45);
+  box-shadow: var(--shadow-md);
+  transition: bottom 0.22s ease;
+}
+.autoscroll-dock.chrome-open {
+  bottom: calc(158px + var(--safe-bottom));
+}
+
+/* Page Jump-Back History Pill */
+.jump-back-pill {
+  position: fixed;
+  left: 14px;
+  top: calc(118px + var(--safe-top));
+  z-index: 76;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(20, 26, 38, 0.92);
+  border: 1px solid var(--accent-gold);
+  color: var(--accent-gold);
+  font-size: 0.74rem;
+  font-weight: 600;
+  box-shadow: var(--shadow-md);
+}
+
+/* Tap-Zone Visual Preview Overlay */
+.tap-zone-guide {
+  position: fixed;
+  inset: 0;
+  z-index: 88;
+  pointer-events: none;
+  display: flex;
+  font-weight: 700;
+  font-size: 1rem;
+  color: #fff;
+  text-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+}
+.tap-zone-guide.rotated-90 { flex-direction: column; }
+.tap-zone-guide.rotated-270 { flex-direction: column-reverse; }
+.tap-zone-guide.rotated-180 { flex-direction: row-reverse; }
+.tz-prev {
+  flex: 0 0 28%;
+  background: rgba(78, 143, 194, 0.34);
+  border: 2px dashed rgba(78, 143, 194, 0.85);
+  display: flex; align-items: center; justify-content: center;
+}
+.tz-center {
+  flex: 1;
+  background: rgba(217, 155, 38, 0.16);
+  display: flex; align-items: center; justify-content: center;
+}
+.tz-next {
+  flex: 0 0 28%;
+  background: rgba(200, 93, 66, 0.34);
+  border: 2px dashed rgba(200, 93, 66, 0.85);
+  display: flex; align-items: center; justify-content: center;
 }

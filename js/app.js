@@ -1,5 +1,5 @@
 /**
- * পড়াশোনা (Porashona) v3.0.0 — Main PWA Controller
+ * পড়াশোনা (Porashona) v4.0.5 — Main PWA Controller
  * Fixes & Upgrades:
  * 1. Exact filename title preservation + monotonic open token + About Document sheet with SHA-1
  * 2. Full Screen Rotation (Orientation Lock Bar + Native 0/90/180/270° Page Rotation + Auto-Refit on resize/orientationchange)
@@ -9,13 +9,14 @@
  *    Non-blocking Floating Sticky Notes with Replies, Customizable Quick Tools, Go-to-Page, PDF Reflow, Tabs & AI Assistant.
  */
 import { hydrateIcons, iconHtml } from './icons.js';
-import { db, uid } from './db.js';
+import { db, uid, isSafeImageDataUrl } from './db.js';
 import { precacheOfflineEngines, getVendorStatus } from './vendor-loader.js';
 import { DEMO_BOOKS } from './demo-content.js';
 import { PdfDocumentController, paginatePlainText, renderReflowHtml, escapeHtml, computeSha1Hex } from './pdf-engine.js';
-import { captureSelectionGeometry, renderAnnotationsOnPage, renderQuoteCardCanvas, COLOR_PALETTE } from './annotation-engine.js';
+import { captureSelectionGeometry, renderAnnotationsOnPage, renderQuoteCardCanvas, rotateRect, COLOR_PALETTE } from './annotation-engine.js';
 import { PdfEditManager, exportFullEditedPdf, saveReusableSignature } from './pdf-editor.js';
 import {
+  normalizeImageToDataUrl,
   enhanceScanCanvas,
   buildPdfFromImageDataUrls,
   createBlankPdf,
@@ -27,14 +28,18 @@ import {
   saveFilledPdfForm,
   downloadConvertedDocument
 } from './pdf-studio-tools.js';
-import { runAiTask, getAiChatHistory, appendAiChatMessage } from './ai-assistant.js';
+import { runAiTask, runAiDocumentSummary, getAiChatHistory, appendAiChatMessage, DEFAULT_GEMINI_MODEL, SUPPORTED_GEMINI_MODELS } from './ai-assistant.js';
 import { DocumentSearchEngine } from './search-engine.js';
 import { BilingualTtsEngine } from './tts-engine.js';
 import { lookupWord, saveVocabEntry, rateFlashcard, getGoogleMeaningUrl, getGoogleTranslateUrl } from './vocab-engine.js';
-import { exportFullLibraryZip, inspectBackupZip, applyBackupRestore, exportQuotesMarkdown } from './backup-engine.js';
+import { exportFullLibraryZip, buildFullLibraryZipBlob, estimateBackupBytes, inspectBackupZip, applyBackupRestore, exportQuotesMarkdown } from './backup-engine.js';
+import { vaultSession, logAuditEvent } from './vault-engine.js';
+import { initProV4Suite } from './pro-v4-suite.js';
 import { recordReadingActivity, getReadingDashboardData, renderStatsViewHtml } from './stats-engine.js';
 
 const $ = (id) => document.getElementById(id);
+let proV4Suite = null;
+let activeMutationCount = 0;
 
 const ALL_CUSTOM_TOOLS = [
   { id: 'text', label: 'Text', icon: 'textTool', pdfOnly: true },
@@ -42,13 +47,16 @@ const ALL_CUSTOM_TOOLS = [
   { id: 'signature', label: 'eSign', icon: 'signature', pdfOnly: true },
   { id: 'image', label: 'Image', icon: 'image', pdfOnly: true },
   { id: 'stamp', label: 'Stamp', icon: 'stamp', pdfOnly: true },
-  { id: 'redact', label: 'Redact', icon: 'redact', pdfOnly: true },
+  { id: 'cover', label: 'Cover', icon: 'redact', pdfOnly: true },
   { id: 'audio', label: 'Voice', icon: 'mic', pdfOnly: true },
   { id: 'note', label: 'Note', icon: 'note', pdfOnly: false },
   { id: 'goto', label: 'Go Page', icon: 'pages', pdfOnly: false },
   { id: 'organize', label: 'Pages', icon: 'grid', pdfOnly: true },
   { id: 'reflow', label: 'Reflow', icon: 'reflow', pdfOnly: true },
   { id: 'rotate90', label: 'Rotate', icon: 'rotate', pdfOnly: true },
+  { id: 'ruler', label: 'Ruler', icon: 'reflow', pdfOnly: false },
+  { id: 'autoscroll', label: 'AutoScroll', icon: 'play', pdfOnly: false },
+  { id: 'snapshot', label: 'Snap', icon: 'camera', pdfOnly: true },
   { id: 'undo', label: 'Undo', icon: 'undo', pdfOnly: true },
   { id: 'redo', label: 'Redo', icon: 'redo', pdfOnly: true }
 ];
@@ -61,6 +69,8 @@ const DEFAULT_PREFS = {
   fontSize: 19,
   lineHeight: 1.85,
   dimmer: 0,
+  amberFilter: 0,
+  readingRulerEnabled: false,
   invertPdf: true,
   marginCrop: false,
   tapZonesEnabled: true,
@@ -111,7 +121,17 @@ const state = {
   wakeLockSentinel: null,
   readingTimerInterval: null,
   deferredInstallPrompt: null,
-  scannerStream: null
+  scannerStream: null,
+  activeVoiceRecorder: null,
+  activeVoiceStream: null,
+  modalSessionId: 0,
+  visitedScrollPages: new Set(),
+  zoomDebounceTimer: null,
+  jumpHistory: [],
+  autoScrollActive: false,
+  autoScrollRaf: null,
+  autoScrollSpeed: 0.9,
+  aiSummaryAbortCtrl: null
 };
 
 const pdfCtrl = new PdfDocumentController();
@@ -147,7 +167,23 @@ function showToast(msg, ms = 2700) {
   }, ms);
 }
 
+function stopVoiceRecorder() {
+  try {
+    if (state.activeVoiceRecorder && state.activeVoiceRecorder.state !== 'inactive') {
+      state.activeVoiceRecorder.stop();
+    }
+  } catch {}
+  state.activeVoiceRecorder = null;
+  if (state.activeVoiceStream) {
+    state.activeVoiceStream.getTracks().forEach((t) => t.stop());
+    state.activeVoiceStream = null;
+  }
+}
+
 function openModal(title, bodyHtml, footButtons = []) {
+  stopScannerCamera();
+  stopVoiceRecorder();
+  state.modalSessionId++;
   $('modalTitle').textContent = title;
   $('modalBody').innerHTML = bodyHtml;
   const foot = $('modalFoot');
@@ -165,7 +201,9 @@ function openModal(title, bodyHtml, footButtons = []) {
 }
 
 function closeModal() {
+  state.modalSessionId++;
   stopScannerCamera();
+  stopVoiceRecorder();
   $('modalBackdrop').classList.add('hidden');
 }
 
@@ -180,6 +218,11 @@ function applyPrefsToDom() {
   document.documentElement.style.setProperty('--reflow-font-size', `${state.prefs.fontSize}px`);
   document.documentElement.style.setProperty('--reflow-line-height', String(state.prefs.lineHeight));
   $('dimmerVeil').style.opacity = String(state.prefs.dimmer || 0);
+  if ($('amberVeil')) $('amberVeil').style.opacity = String(state.prefs.amberFilter || 0);
+  if ($('readingRuler')) {
+    const inReader = !$('readerOverlay').classList.contains('hidden');
+    $('readingRuler').classList.toggle('hidden', !(inReader && state.prefs.readingRulerEnabled));
+  }
   $('booksGrid').classList.toggle('list-mode', Boolean(state.prefs.listView));
   $('toggleViewModeBtn').innerHTML = iconHtml(state.prefs.listView ? 'grid' : 'list');
   $('zoomLabel').textContent = `${Math.round(state.prefs.zoom * 100)}%`;
@@ -196,6 +239,64 @@ function applyPrefsToDom() {
 /* =========================================================
    BOOT, SERVICE WORKER & RESIZE / ROTATION AUTO-REFIT
    ========================================================= */
+async function handleZipRestoreFile(file) {
+  try {
+      $('backupProgressText').textContent = 'Validating ZIP backup…';
+      const parsed = await inspectBackupZip(file);
+      $('backupProgressText').textContent = '';
+      openModal('Restore Backup Preview', `
+        <div class="editorial-card" style="margin-bottom:12px;">
+          <div class="eyebrow">Validated Schema v${parsed.manifest.schemaVersion}</div>
+          <div style="font-size:0.86rem;line-height:1.7;">
+            <div><strong>Exported:</strong> ${new Date(parsed.summary.exportedAt).toLocaleString()}</div>
+            <div><strong>Books:</strong> ${parsed.summary.books} (${parsed.summary.documents} files${parsed.summary.vaultDocuments ? ` · ${parsed.summary.vaultDocuments} 🔒 vaulted` : ''})</div>
+            <div><strong>Quotes:</strong> ${parsed.summary.annotations} · <strong>PDF Edits:</strong> ${parsed.summary.edits}</div>
+            ${!parsed.summary.vaultDocuments ? `<div style="font-size:0.78rem;color:var(--accent-sage);margin-top:4px;">Local encrypted Vault items are safely preserved during restore.</div>` : ''}
+            <div><strong>Bookmarks:</strong> ${parsed.summary.bookmarks} · <strong>Vocabulary:</strong> ${parsed.summary.vocab}</div>
+          </div>
+        </div>
+        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0;">
+          Choose <strong>Merge</strong> to safely add backup contents, or <strong>Replace All</strong> for an atomic transaction restore.
+        </p>
+      `, [
+        { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
+        {
+          label: 'Replace All', cls: 'btn-danger', onClick: async (c) => {
+            c();
+            try {
+              await applyBackupRestore(parsed, 'replace', (m) => { $('backupProgressText').textContent = m; });
+              const restoredPrefs = await db.getSetting('prefs', null);
+              if (restoredPrefs) { state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs }; applyPrefsToDom(); }
+              await refreshAllViews();
+              showToast('Full library replaced from backup.');
+            } catch (err2) {
+              $('backupProgressText').textContent = '';
+              showToast(`Restore failed: ${err2.message}`);
+            }
+          }
+        },
+        {
+          label: 'Merge (Recommended)', cls: 'btn-primary', onClick: async (c) => {
+            c();
+            try {
+              await applyBackupRestore(parsed, 'merge', (m) => { $('backupProgressText').textContent = m; });
+              const restoredPrefs = await db.getSetting('prefs', null);
+              if (restoredPrefs) { state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs }; applyPrefsToDom(); }
+              await refreshAllViews();
+              showToast('Backup merged into library!');
+            } catch (err2) {
+              $('backupProgressText').textContent = '';
+              showToast(`Restore failed: ${err2.message}`);
+            }
+          }
+        }
+      ]);
+    } catch (err) {
+      $('backupProgressText').textContent = '';
+      showToast(`Restore error: ${err.message}`);
+    }
+}
+
 async function init() {
   hydrateIcons(document);
   const savedPrefs = await db.getSetting('prefs', null);
@@ -223,9 +324,99 @@ async function init() {
     });
   }
 
+  // Initialize Unified Pro v4.0.0 Security & Toolkit Suite
+  proV4Suite = initProV4Suite({
+    showToast,
+    getActiveBook: () => state.activeBook,
+    getActiveFile: () => state.activeFile,
+    persistActivePdfBuffer: async (newBuf, toastMsg) => {
+      if (!state.activeBook || !state.activeFile) return;
+      activeMutationCount += 1;
+      try {
+        state.activeFile.binary = newBuf;
+        if (!state.activeBook.ephemeral) {
+          if (state.activeBook.inVault && vaultSession.isUnlocked()) {
+            await vaultSession.encryptBookIntoVault(state.activeBook, state.activeFile);
+          } else {
+            await db.put('files', state.activeFile);
+          }
+        }
+        await openBookInReader(state.activeBook.id, state.currentPage);
+        showToast(toastMsg || 'PDF updated.');
+      } finally {
+        activeMutationCount = Math.max(0, activeMutationCount - 1);
+      }
+    },
+    refreshLibrary: async () => { await refreshAllViews(); },
+    exportPlainZipBlob: async () => {
+      activeMutationCount += 1;
+      try {
+        const { blob } = await buildFullLibraryZipBlob((msg) => {
+          const elMsg = $('backupProgressText');
+          if (elMsg) elMsg.textContent = msg;
+        });
+        return blob;
+      } finally {
+        activeMutationCount = Math.max(0, activeMutationCount - 1);
+      }
+    },
+    restorePlainZipFile: async (zipFile) => { await handleZipRestoreFile(zipFile); },
+    onBeforeVaultMove: async (bookId) => {
+      searchEngine.invalidate(bookId);
+      await db.delete('searchIndex', bookId);
+      if (state.activeBook?.id === bookId) {
+        await closeReader();
+      }
+      state.openTabs = state.openTabs.filter((t) => t.id !== bookId);
+    }
+  });
+
+  vaultSession.onLock(() => {
+    if (state.activeBook?.inVault) {
+      void closeReader();
+      showToast('ভল্ট লক হওয়ায় সুরক্ষিত PDF বন্ধ করা হয়েছে।');
+    }
+  });
+  void logAuditEvent('system', 'app_boot_v4', 'পড়াশোনা v4.0.5 initialized');
+
+  // Consume files shared from Android Share Sheet (Web Share Target API -> POST /share-target)
+  await consumeSharedTargetFiles();
+
   const hash = location.hash.replace('#', '');
   if (['library', 'tools', 'quotes', 'vocab', 'stats', 'backup'].includes(hash)) {
     switchNav(hash);
+  }
+}
+
+async function consumeSharedTargetFiles() {
+  const params = new URLSearchParams(location.search);
+  if (params.get('shared') !== '1' || !('caches' in window)) return;
+  try {
+    history.replaceState(null, '', './index.html');
+    const cache = await caches.open('porashona-shared-v4.0.5');
+    const manifestUrl = new URL('./__shared_manifest.json', location.href).href;
+    const manifestRes = await cache.match(manifestUrl);
+    if (!manifestRes) return;
+    const { files = [] } = await manifestRes.json();
+    let firstBook = null;
+    for (const entry of files) {
+      const fileRes = await cache.match(entry.key);
+      if (!fileRes) continue;
+      const blob = await fileRes.blob();
+      const name = entry.name || 'Shared_Document.pdf';
+      const file = new File([blob], name, { type: entry.type || blob.type || 'application/pdf' });
+      const book = await importSingleFile(file);
+      if (book && !firstBook) firstBook = book;
+      await cache.delete(entry.key);
+    }
+    await cache.delete(manifestUrl);
+    if (firstBook) {
+      await refreshAllViews();
+      showToast(`Opened shared file: "${firstBook.title}"`);
+      await openBookInReader(firstBook.id);
+    }
+  } catch (err) {
+    showToast(`Could not open shared file: ${err.message}`);
   }
 }
 
@@ -310,15 +501,43 @@ async function registerServiceWorkerAndPwa() {
   if ('serviceWorker' in navigator) {
     try {
       const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      const promptSafeSwUpdate = (worker) => {
+        if (!worker) return;
+        const banner = $('swUpdateBanner');
+        const applyBtn = $('applySwUpdateBtn');
+        const dismissBtn = $('dismissSwUpdateBtn');
+        if (!banner || !applyBtn) {
+          showToast('New v4 update ready — reload when idle.');
+          return;
+        }
+        banner.classList.remove('hidden');
+        applyBtn.onclick = () => {
+          if (activeMutationCount > 0) {
+            showToast('অ্যাক্টিভ সেভ/এক্সপোর্ট শেষ হলে তারপর রিলোড করুন।');
+            return;
+          }
+          banner.classList.add('hidden');
+          worker.postMessage({ type: 'SKIP_WAITING' });
+        };
+        if (dismissBtn) dismissBtn.onclick = () => banner.classList.add('hidden');
+      };
+
+      if (reg.waiting) promptSafeSwUpdate(reg.waiting);
       reg.addEventListener('updatefound', () => {
         const nw = reg.installing;
         if (nw) {
           nw.addEventListener('statechange', () => {
             if (nw.state === 'installed' && navigator.serviceWorker.controller) {
-              showToast('New version ready — close & reopen to update.');
+              promptSafeSwUpdate(nw);
             }
           });
         }
+      });
+      let swReloading = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (swReloading || activeMutationCount > 0) return;
+        swReloading = true;
+        window.location.reload();
       });
     } catch (err) {
       console.warn('SW registration skipped:', err.message);
@@ -363,7 +582,7 @@ async function updatePwaDiagnostics() {
   if (box) {
     box.innerHTML = `
       <div><strong>Network:</strong> ${navigator.onLine ? 'Online' : 'Offline'}</div>
-      <div><strong>Service Worker:</strong> ${swActive ? 'Active (v3.0.1)' : 'Pending first HTTPS reload'}</div>
+      <div><strong>Service Worker:</strong> ${swActive ? `Active (v${escapeHtml(cacheInfo?.version || '4.0.5')})` : 'Pending first HTTPS reload'}</div>
       <div><strong>App Shell Cache:</strong> ${cacheInfo ? `${cacheInfo.shellCount}/${cacheInfo.expectedShellCount} files${shellReady ? ' · Complete ✓' : ' · Incomplete'}` : 'Checking…'}</div>
       <div><strong>PDF.js + Worker:</strong> ${vendor.localPdf && vendor.localPdfWorker ? 'Bundled locally ✓' : vendor.cachedPdf && vendor.cachedPdfWorker ? 'Cached offline ✓' : 'Online fallback'}</div>
       <div><strong>PDF Editor / ZIP:</strong> pdf-lib (${vendor.localPdfLib ? 'Local ✓' : vendor.cachedPdfLib ? 'Cached' : 'Online'}), JSZip (${vendor.localZip ? 'Local ✓' : vendor.cachedZip ? 'Cached' : 'Native ZIP'})</div>
@@ -398,9 +617,9 @@ async function renderStorageOptimizer() {
     <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:var(--bg-surface-2);font-size:0.78rem;">
       <div style="min-width:0;flex:1;">
         <div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600;">${escapeHtml(item.title)}</div>
-        <div style="color:var(--text-muted);font-size:0.72rem;">${item.offloaded ? 'Offloaded (0 KB binary · Notes kept)' : formatBytes(item.bytes)}</div>
+        <div style="color:var(--text-muted);font-size:0.72rem;">${item.inVault ? `🔒 Vault (${formatBytes(item.bytes)})` : item.offloaded ? 'Offloaded (0 KB binary · Notes kept)' : formatBytes(item.bytes)}</div>
       </div>
-      ${!item.offloaded ? `<button class="btn btn-ghost btn-sm" data-offload-id="${item.id}" type="button">Offload</button>` : `<span style="color:var(--accent-sage);font-size:0.72rem;">Saved ✓</span>`}
+      ${item.inVault ? `<span style="color:var(--accent-gold);font-size:0.72rem;">🔒 Encrypted</span>` : !item.offloaded ? `<button class="btn btn-ghost btn-sm" data-offload-id="${escapeHtml(String(item.id))}" type="button">Offload</button>` : `<span style="color:var(--accent-sage);font-size:0.72rem;">Saved ✓</span>`}
     </div>
   `).join('');
 
@@ -413,9 +632,13 @@ async function offloadBookBinary(bookId) {
   const book = await db.get('books', bookId);
   if (!book) return;
   await db.delete('files', bookId);
+  await db.delete('vaultItems', bookId);
   await db.delete('searchIndex', bookId);
+  searchEngine.invalidate(bookId);
   book.offloaded = true;
+  book.inVault = false;
   await db.put('books', book);
+  syncActiveBookRecord(book);
   await refreshAllViews();
   await renderStorageOptimizer();
   await updatePwaDiagnostics();
@@ -481,13 +704,13 @@ function bindGlobalEvents() {
     await relinkOffloadedBookFile(targetId, file);
   });
 
-  // Editor Insert Image Input
+  // Editor Insert Image Input (normalizes WebP/GIF/AVIF/PNG/JPEG via canvas — Finding #11)
   $('editorImageInput').addEventListener('change', async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = async () => {
+    try {
+      const norm = await normalizeImageToDataUrl(file, { maxDim: 1600, preferPng: true });
       const pos = state.pendingImagePlacement || { page: state.currentPage, x: 0.2, y: 0.25 };
       state.pendingImagePlacement = null;
       await addPdfEditItem({
@@ -497,11 +720,12 @@ function bindGlobalEvents() {
         y: pos.y,
         width: 0.34,
         height: 0.20,
-        dataUrl: reader.result
+        dataUrl: norm.dataUrl
       });
       setActiveEditorTool(null);
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      showToast(`Image could not be inserted: ${err.message}`);
+    }
   });
 
   // Drag & Drop files onto workspace
@@ -568,17 +792,21 @@ function bindGlobalEvents() {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
     if (!files.length) return;
-    showToast(`Converting ${files.length} image(s) to PDF…`);
-    const urls = await Promise.all(files.map((f) => new Promise((res) => {
-      const r = new FileReader();
-      r.onload = () => res(r.result);
-      r.readAsDataURL(f);
-    })));
-    const title = `Photos_${new Date().toISOString().slice(0, 10)}`;
-    const buf = await buildPdfFromImageDataUrls(urls, title);
-    const book = await saveGeneratedPdfToLibrary(buf, `${title}.pdf`);
-    await refreshAllViews();
-    openBookInReader(book.id);
+    try {
+      showToast(`Normalizing & converting ${files.length} image(s) to PDF…`);
+      const urls = [];
+      for (const f of files) {
+        const norm = await normalizeImageToDataUrl(f, { maxDim: 1800, preferPng: false, quality: 0.86 });
+        urls.push(norm.dataUrl);
+      }
+      const title = `Photos_${new Date().toISOString().slice(0, 10)}`;
+      const buf = await buildPdfFromImageDataUrls(urls, title);
+      const book = await saveGeneratedPdfToLibrary(buf, `${title}.pdf`);
+      await refreshAllViews();
+      openBookInReader(book.id);
+    } catch (err) {
+      showToast(`Image-to-PDF failed: ${err.message}`);
+    }
   });
   $('openMergePdfBtn').addEventListener('click', openMergePdfsModal);
 
@@ -632,7 +860,7 @@ function bindGlobalEvents() {
 
   $('offloadCompletedBtn').addEventListener('click', async () => {
     const books = await db.getAll('books');
-    const finished = books.filter((b) => b.format === 'pdf' && !b.offloaded && b.totalPages > 0 && b.currentPage >= b.totalPages);
+    const finished = books.filter((b) => b.format === 'pdf' && !b.offloaded && !b.inVault && b.totalPages > 0 && b.currentPage >= b.totalPages);
     if (!finished.length) {
       showToast('No finished PDFs to offload.');
       return;
@@ -650,12 +878,27 @@ function bindGlobalEvents() {
   });
 
   $('exportFullZipBtn').addEventListener('click', async () => {
-    try {
-      await exportFullLibraryZip((msg) => { $('backupProgressText').textContent = msg; });
-      showToast('Full ZIP library backup exported!');
-    } catch (err) {
-      showToast(`Backup failed: ${err.message}`);
+    const runExport = async () => {
+      try {
+        await exportFullLibraryZip((msg) => { $('backupProgressText').textContent = msg; });
+        showToast('Full ZIP library backup exported!');
+      } catch (err) {
+        showToast(`Backup failed: ${err.message}`);
+      }
+    };
+    const est = await estimateBackupBytes();
+    if (est.bytes > 100 * 1024 * 1024) {
+      openModal('Large Backup Warning', `
+        <p style="font-size:0.86rem;color:var(--text-secondary);margin-top:0;line-height:1.5;">
+          Your library currently holds <strong>${formatBytes(est.bytes)}</strong> across ${est.fileCount} stored document(s). Building a full ZIP holds files in memory and may be slow on mobile devices. You can offload finished PDFs first or continue now.
+        </p>
+      `, [
+        { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
+        { label: 'Export Anyway', cls: 'btn-primary', onClick: (c) => { c(); runExport(); } }
+      ]);
+      return;
     }
+    await runExport();
   });
 
   $('importFullZipBtn').addEventListener('click', () => $('zipRestoreInput').click());
@@ -663,60 +906,7 @@ function bindGlobalEvents() {
     const file = e.target.files?.[0];
     if (!file) return;
     e.target.value = '';
-    try {
-      $('backupProgressText').textContent = 'Validating ZIP backup…';
-      const parsed = await inspectBackupZip(file);
-      $('backupProgressText').textContent = '';
-      openModal('Restore Backup Preview', `
-        <div class="editorial-card" style="margin-bottom:12px;">
-          <div class="eyebrow">Validated Schema v${parsed.manifest.schemaVersion}</div>
-          <div style="font-size:0.86rem;line-height:1.7;">
-            <div><strong>Exported:</strong> ${new Date(parsed.summary.exportedAt).toLocaleString()}</div>
-            <div><strong>Books:</strong> ${parsed.summary.books} (${parsed.summary.documents} stored files)</div>
-            <div><strong>Quotes:</strong> ${parsed.summary.annotations} · <strong>PDF Edits:</strong> ${parsed.summary.edits}</div>
-            <div><strong>Bookmarks:</strong> ${parsed.summary.bookmarks} · <strong>Vocabulary:</strong> ${parsed.summary.vocab}</div>
-          </div>
-        </div>
-        <p style="font-size:0.84rem;color:var(--text-secondary);margin:0;">
-          Choose <strong>Merge</strong> to safely add backup contents, or <strong>Replace All</strong> for an atomic transaction restore.
-        </p>
-      `, [
-        { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
-        {
-          label: 'Replace All', cls: 'btn-danger', onClick: async (c) => {
-            c();
-            try {
-              await applyBackupRestore(parsed, 'replace', (m) => { $('backupProgressText').textContent = m; });
-              const restoredPrefs = await db.getSetting('prefs', null);
-              if (restoredPrefs) { state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs }; applyPrefsToDom(); }
-              await refreshAllViews();
-              showToast('Full library replaced from backup.');
-            } catch (err2) {
-              $('backupProgressText').textContent = '';
-              showToast(`Restore failed: ${err2.message}`);
-            }
-          }
-        },
-        {
-          label: 'Merge (Recommended)', cls: 'btn-primary', onClick: async (c) => {
-            c();
-            try {
-              await applyBackupRestore(parsed, 'merge', (m) => { $('backupProgressText').textContent = m; });
-              const restoredPrefs = await db.getSetting('prefs', null);
-              if (restoredPrefs) { state.prefs = { ...DEFAULT_PREFS, ...restoredPrefs }; applyPrefsToDom(); }
-              await refreshAllViews();
-              showToast('Backup merged into library!');
-            } catch (err2) {
-              $('backupProgressText').textContent = '';
-              showToast(`Restore failed: ${err2.message}`);
-            }
-          }
-        }
-      ]);
-    } catch (err) {
-      $('backupProgressText').textContent = '';
-      showToast(`Restore error: ${err.message}`);
-    }
+    await handleZipRestoreFile(file);
   });
 
   $('cacheOfflineEngineBtn').addEventListener('click', async () => {
@@ -778,12 +968,33 @@ function bindGlobalEvents() {
   $('pageCounterPill').addEventListener('click', openGoToPageModal);
   $('zoomOutBtn').addEventListener('click', () => adjustZoom(-0.15));
   $('zoomInBtn').addEventListener('click', () => adjustZoom(0.15));
-  $('zoomResetBtn').addEventListener('click', () => { state.prefs.zoom = 1.0; savePrefs(); renderActiveDocument(); });
+  $('zoomResetBtn').addEventListener('click', () => applyInstantZoom(1.0, true));
 
   // Screen Rotation & Orientation Bar
   $('toggleOrientBarBtn').addEventListener('click', () => {
-    $('orientationBar').classList.toggle('hidden');
+    const hidden = $('orientationBar').classList.toggle('hidden');
+    $('floatingRail').classList.toggle('orient-open', !hidden && state.chromeVisible);
   });
+
+  // Page Jump-Back History Pill
+  $('jumpBackPill').addEventListener('click', () => {
+    const prevPage = state.jumpHistory.pop();
+    updateJumpBackPill();
+    if (prevPage) goToPage(prevPage, { recordHistory: false });
+  });
+
+  // Hands-Free Auto-Scroll Teleprompter
+  $('autoScrollToggleBtn').addEventListener('click', () => {
+    if (state.autoScrollActive) pauseAutoScroll();
+    else resumeAutoScroll();
+  });
+  $('autoScrollSpeedSel').addEventListener('change', (e) => {
+    state.autoScrollSpeed = Number(e.target.value) || 0.9;
+  });
+  $('autoScrollCloseBtn').addEventListener('click', stopAutoScroll);
+
+  // Focus Reading Ruler vertical drag
+  setupReadingRulerDrag();
   $('orientationBar').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-orient]');
     if (btn) handleOrientationAction(btn.dataset.orient);
@@ -809,8 +1020,8 @@ function bindGlobalEvents() {
   $('exportAnnotatedPdfBtn').addEventListener('click', async () => {
     if (!state.activeBook || state.activeBook.format !== 'pdf' || !state.activeFile?.binary) return;
     try {
-      showToast('Flattening highlights, edits & redactions into PDF…');
-      await exportFullEditedPdf(state.activeFile.binary, {
+      showToast('Flattening highlights & visual edits into PDF…');
+      const res = await exportFullEditedPdf(state.activeFile.binary, {
         annotations: state.activeAnnotations,
         edits: state.activeEdits,
         metadata: {
@@ -821,7 +1032,11 @@ function bindGlobalEvents() {
         },
         filename: `${state.activeBook.title}-edited.pdf`
       });
-      showToast('Edited PDF downloaded!');
+      if (res?.warnings?.length) {
+        showToast(`PDF exported with warning: ${res.warnings[0]}`, 4200);
+      } else {
+        showToast('Edited PDF downloaded!');
+      }
     } catch (err) {
       showToast(`Export error: ${err.message}`);
     }
@@ -882,7 +1097,11 @@ function bindGlobalEvents() {
     if (Number(e.target.value) > 0) showToast(`Sleep timer set for ${e.target.value} min.`);
   });
 
-  // Selection Popover Actions
+  // Selection Popover Actions (prevent pointerdown from collapsing active text selection before click)
+  $('selectionPopover').addEventListener('pointerdown', (e) => {
+    if (e.target.closest('button')) e.preventDefault();
+  });
+
   $('selectionPopover').addEventListener('click', async (e) => {
     const colorBtn = e.target.closest('[data-hl-color]');
     if (colorBtn) {
@@ -895,30 +1114,38 @@ function bindGlobalEvents() {
     }
   });
 
+  $('selDeselectBtn').addEventListener('click', () => {
+    clearActiveTextSelection();
+  });
+
   // Non-blocking Sticky Note from selection (keeps PDF visible!)
   $('selNoteBtn').addEventListener('click', () => {
     const sel = state.activeSelection;
     if (!sel) return;
-    hideSelectionPopover();
+    clearActiveTextSelection();
     openFloatingStickyNote({ mode: 'new', selection: sel });
   });
 
   $('selCopyBtn').addEventListener('click', async () => {
-    if (!state.activeSelection) return;
-    await copyQuoteText(state.activeSelection.text, state.activeBook?.title, state.activeSelection.page);
-    hideSelectionPopover();
+    const sel = state.activeSelection;
+    if (!sel) return;
+    clearActiveTextSelection();
+    await copyQuoteText(sel.text, state.activeBook?.title, sel.page);
   });
 
   $('selShareBtn').addEventListener('click', async () => {
-    if (!state.activeSelection) return;
-    await shareQuoteText(state.activeSelection.text, state.activeBook?.title, state.activeSelection.page);
-    hideSelectionPopover();
+    const sel = state.activeSelection;
+    if (!sel) return;
+    const title = state.activeBook?.title || '';
+    const author = state.activeBook?.author || '';
+    clearActiveTextSelection();
+    await shareQuoteText(sel.text, title, sel.page, '', author);
   });
 
   $('selCardBtn').addEventListener('click', () => {
-    if (!state.activeSelection) return;
     const sel = state.activeSelection;
-    hideSelectionPopover();
+    if (!sel) return;
+    clearActiveTextSelection();
     openQuoteCardModal({
       text: sel.text,
       bookTitle: state.activeBook?.title || 'পড়াশোনা',
@@ -929,22 +1156,24 @@ function bindGlobalEvents() {
   });
 
   $('selDictBtn').addEventListener('click', () => {
-    if (!state.activeSelection) return;
-    const text = state.activeSelection.text;
-    hideSelectionPopover();
-    openDictionaryModal(text);
+    const sel = state.activeSelection;
+    if (!sel) return;
+    clearActiveTextSelection();
+    openDictionaryModal(sel.text);
   });
 
   $('selGoogleBtn').addEventListener('click', () => {
-    if (!state.activeSelection) return;
-    window.open(getGoogleMeaningUrl(state.activeSelection.text), '_blank', 'noopener');
-    hideSelectionPopover();
+    const sel = state.activeSelection;
+    if (!sel) return;
+    clearActiveTextSelection();
+    window.open(getGoogleMeaningUrl(sel.text), '_blank', 'noopener');
   });
 
   $('selTranslateBtn').addEventListener('click', () => {
-    if (!state.activeSelection) return;
-    window.open(getGoogleTranslateUrl(state.activeSelection.text), '_blank', 'noopener');
-    hideSelectionPopover();
+    const sel = state.activeSelection;
+    if (!sel) return;
+    clearActiveTextSelection();
+    window.open(getGoogleTranslateUrl(sel.text), '_blank', 'noopener');
   });
 
   // Keyboard shortcuts
@@ -954,7 +1183,7 @@ function bindGlobalEvents() {
     if (state.touchLocked) return;
     if (e.key === 'ArrowRight' || e.key === 'PageDown') { e.preventDefault(); stepPage(1); }
     else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); stepPage(-1); }
-    else if (e.key === 'Escape') { closeStudioDrawer(); hideSelectionPopover(); setActiveEditorTool(null); }
+    else if (e.key === 'Escape') { closeStudioDrawer(); clearActiveTextSelection(); setActiveEditorTool(null); }
     else if (e.key === '+' || e.key === '=') adjustZoom(0.15);
     else if (e.key === '-') adjustZoom(-0.15);
     else if (e.key.toLowerCase() === 'g') openGoToPageModal();
@@ -966,12 +1195,22 @@ function bindGlobalEvents() {
 /* =========================================================
    SCREEN ROTATION & ORIENTATION ENGINE (FIX #2)
    ========================================================= */
+async function persistBookViewState() {
+  if (!state.activeBook || state.activeBook.ephemeral) return;
+  const fresh = (await db.get('books', state.activeBook.id)) || state.activeBook;
+  const merged = { ...fresh, zoom: state.prefs.zoom, rotation: state.pageRotation };
+  state.activeBook = merged;
+  await db.put('books', merged).catch(() => {});
+}
+
 async function handleOrientationAction(mode) {
   if (mode === 'rotate90') {
     state.pageRotation = (state.pageRotation + 90) % 360;
     $('pageRotateDegLabel').textContent = `Page ${state.pageRotation}°`;
+    await persistBookViewState();
+    pdfCtrl.clearBitmapCache();
     await renderActiveDocument();
-    showToast(`Page rotated to ${state.pageRotation}°.`);
+    showToast(`Page rotated to ${state.pageRotation}° (tap zones auto-adjusted).`);
     return;
   }
 
@@ -989,31 +1228,41 @@ async function handleOrientationAction(mode) {
 
   try {
     if (mode === 'auto') {
+      state.pageRotation = 0;
+      $('pageRotateDegLabel').textContent = `Page ${state.pageRotation}°`;
+  if ($('readingRuler')) $('readingRuler').classList.toggle('hidden', !state.prefs.readingRulerEnabled);
       if (screen.orientation?.unlock) screen.orientation.unlock();
       if (document.fullscreenElement) await document.exitFullscreen().catch(() => {});
+      await persistBookViewState();
       showToast('Auto-Rotate enabled (follows device tilt).');
     } else if (screen.orientation?.lock) {
-      // Many mobile browsers require fullscreen or standalone PWA for orientation.lock()
-      if (!document.fullscreenElement && !window.matchMedia('(display-mode: standalone)').matches) {
+      // Android Chrome requires fullscreen before screen.orientation.lock() even in standalone PWA
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
         await document.documentElement.requestFullscreen().catch(() => {});
       }
       await screen.orientation.lock(lockMap[mode]);
-      showToast(`Screen locked to ${mode}.`);
+      state.pageRotation = 0;
+      $('pageRotateDegLabel').textContent = 'Page 0°';
+      await persistBookViewState();
+      showToast(`Screen rotated to ${mode}.`);
     } else {
       throw new Error('OS orientation lock unavailable');
     }
   } catch {
-    // Graceful fallback: rotate page viewport 90° when landscape requested on desktop/restricted browser!
+    // Graceful fallback: rotate page 90°/270° AND auto-rotate tap/swipe zones to match!
     if (mode === 'landscape' || mode === 'landscape-rev') {
       state.pageRotation = mode === 'landscape' ? 90 : 270;
       $('pageRotateDegLabel').textContent = `Page ${state.pageRotation}°`;
-      showToast('Browser restricted OS lock — rotated page view instead.');
+      await persistBookViewState();
+      showToast('Rotated page to Landscape (Top = Prev, Bottom = Next).');
     } else if (mode === 'portrait') {
       state.pageRotation = 0;
       $('pageRotateDegLabel').textContent = 'Page 0°';
+      await persistBookViewState();
       showToast('Reset page view to Portrait (0°).');
     }
   }
+  pdfCtrl.clearBitmapCache();
   setTimeout(() => renderActiveDocument().catch(() => {}), 220);
 }
 
@@ -1150,18 +1399,58 @@ async function openQuickEphemeralFile(file) {
 async function relinkOffloadedBookFile(bookId, file) {
   const book = await db.get('books', bookId);
   if (!book) return;
-  if (book.format === 'pdf') {
-    const ab = await file.arrayBuffer();
-    await db.put('files', { id: bookId, mime: 'application/pdf', binary: ab });
-  } else {
-    const text = await file.text();
-    await db.put('files', { id: bookId, mime: book.format === 'md' ? 'text/markdown' : 'text/plain', pages: paginatePlainText(text, 2400) });
+  const isPdf = book.format === 'pdf';
+  const payloadData = isPdf ? await file.arrayBuffer() : await file.text();
+  const newSha1 = await computeSha1Hex(payloadData);
+
+  const commitRelink = async (clearOldAnnotations = false) => {
+    if (isPdf) {
+      await db.put('files', { id: bookId, mime: 'application/pdf', binary: payloadData });
+    } else {
+      await db.put('files', { id: bookId, mime: book.format === 'md' ? 'text/markdown' : 'text/plain', pages: paginatePlainText(payloadData, 2400) });
+    }
+    if (clearOldAnnotations) {
+      const oldAnns = await db.getByIndex('annotations', 'documentId', bookId);
+      for (const a of oldAnns) await db.delete('annotations', a.id);
+      const oldEdits = await db.getByIndex('edits', 'documentId', bookId);
+      for (const ed of oldEdits) await db.delete('edits', ed.id);
+      book.currentPage = 1;
+    }
+    book.offloaded = false;
+    book.sha1 = newSha1 || book.sha1;
+    book.fileName = file.name;
+    book.fileSize = file.size;
+    await db.put('books', book);
+    syncActiveBookRecord(book);
+    await refreshAllViews();
+    showToast(`Re-linked "${book.title}" — opening Page ${book.currentPage}!`);
+    await openBookInReader(bookId);
+  };
+
+  // Finding #5: Verify SHA-1 matches original document before re-attaching!
+  if (book.sha1 && newSha1 && book.sha1 !== newSha1) {
+    openModal('Different File Selected (SHA-1 Mismatch)', `
+      <p style="font-size:0.86rem;color:var(--text-secondary);margin-top:0;line-height:1.55;">
+        The file <strong>${escapeHtml(file.name)}</strong> does not match the original SHA-1 fingerprint of <strong>${escapeHtml(book.title)}</strong>.
+      </p>
+      <p style="font-size:0.83rem;color:var(--text-secondary);line-height:1.5;">
+        Attaching a different document may cause saved page numbers, highlights, and notes to misalign.
+      </p>
+    `, [
+      { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
+      { label: 'Replace & Keep Notes', cls: 'btn-gold', onClick: async (c) => { c(); await commitRelink(false); } },
+      { label: 'Replace & Clear Old Highlights', cls: 'btn-danger', onClick: async (c) => { c(); await commitRelink(true); } }
+    ]);
+    return;
   }
-  book.offloaded = false;
-  await db.put('books', book);
-  await refreshAllViews();
-  showToast(`Re-linked "${book.title}" — resuming Page ${book.currentPage}!`);
-  await openBookInReader(bookId);
+
+  await commitRelink(false);
+}
+
+function syncActiveBookRecord(updatedBook) {
+  if (!updatedBook || state.activeBook?.id !== updatedBook.id) return;
+  state.activeBook = { ...state.activeBook, ...updatedBook };
+  $('readerDocTitle').textContent = state.activeBook.title;
 }
 
 /* =========================================================
@@ -1194,9 +1483,15 @@ async function renderLibrary() {
     $('continueTitle').textContent = recentBook.title;
     const pct = Math.round((recentBook.currentPage / Math.max(1, recentBook.totalPages)) * 100);
     $('continueSub').textContent = `${recentBook.author || 'Unknown'} · Page ${recentBook.currentPage} of ${recentBook.totalPages} (${pct}%)`;
-    $('continueCover').innerHTML = recentBook.coverUrl
-      ? `<img src="${recentBook.coverUrl}" alt="Cover">`
-      : `<span style="font-family:var(--font-serif);font-size:1.4rem;font-weight:700;color:#fbf8f1;">প</span>`;
+    $('continueCover').innerHTML = '';
+    if (isSafeImageDataUrl(recentBook.coverUrl)) {
+      const cImg = document.createElement('img');
+      cImg.src = recentBook.coverUrl;
+      cImg.alt = 'Cover';
+      $('continueCover').appendChild(cImg);
+    } else {
+      $('continueCover').innerHTML = `<span style="font-family:var(--font-serif);font-size:1.4rem;font-weight:700;color:#fbf8f1;">প</span>`;
+    }
     $('continueReadBtn').onclick = () => openBookInReader(recentBook.id);
     $('continueInfoBtn').onclick = () => openAboutDocumentModal(recentBook.id);
   } else {
@@ -1266,17 +1561,20 @@ async function renderLibrary() {
 
   grid.innerHTML = filtered.map((b) => {
     const pct = Math.min(100, Math.round((b.currentPage / Math.max(1, b.totalPages)) * 100));
+    const safeId = escapeHtml(String(b.id));
+    const safePalette = Number(b.palette) % 5 || 0;
+    const hasSafeCover = isSafeImageDataUrl(b.coverUrl);
     return `
-      <article class="book-card" data-book-id="${b.id}">
-        <div class="book-cover-box palette-${b.palette || 0}" data-open-book="${b.id}">
+      <article class="book-card" data-book-id="${safeId}">
+        <div class="book-cover-box palette-${safePalette}" data-open-book="${safeId}">
           <div class="book-cover-spine"></div>
-          ${b.coverUrl ? `<img src="${b.coverUrl}" alt="Cover" loading="lazy">` : ''}
+          ${hasSafeCover ? `<img src="${escapeHtml(b.coverUrl)}" alt="Cover" loading="lazy">` : ''}
           <span class="book-format-tag">${escapeHtml(b.format || 'doc')}</span>
-          ${b.offloaded ? `<span class="book-offload-tag">Offloaded</span>` : ''}
-          <button class="book-fav-btn ${b.favorite ? 'active' : ''}" data-fav-book="${b.id}" type="button" title="Toggle Favorite">
+          ${b.inVault ? `<span class="book-offload-tag" style="background:rgba(217,155,38,0.92);color:#141923;">🔒 Vault</span>` : b.offloaded ? `<span class="book-offload-tag">Offloaded</span>` : ''}
+          <button class="book-fav-btn ${b.favorite ? 'active' : ''}" data-fav-book="${safeId}" type="button" title="Toggle Favorite">
             ${iconHtml(b.favorite ? 'starFilled' : 'star')}
           </button>
-          ${!b.coverUrl ? `
+          ${!hasSafeCover ? `
             <div class="book-cover-typography">
               <div class="c-title">${escapeHtml(b.title)}</div>
               <div class="c-author">${escapeHtml(b.author || '')}</div>
@@ -1284,12 +1582,12 @@ async function renderLibrary() {
           ` : ''}
         </div>
         <div class="book-card-body">
-          <div class="book-title" data-open-book="${b.id}">${escapeHtml(b.title)}</div>
+          <div class="book-title" data-open-book="${safeId}">${escapeHtml(b.title)}</div>
           <div class="book-author">${escapeHtml(b.author || 'Document')}${b.collection ? ` · ${escapeHtml(b.collection)}` : ''}</div>
           <div class="progress-track"><div class="progress-fill" style="width:${pct}%"></div></div>
           <div class="book-card-foot">
             <span>Pg ${b.currentPage}/${b.totalPages} (${pct}%)</span>
-            <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:0.72rem;" data-about-book="${b.id}" type="button">About</button>
+            <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:0.72rem;" data-about-book="${safeId}" type="button">About</button>
           </div>
         </div>
       </article>
@@ -1339,7 +1637,7 @@ async function openAboutDocumentModal(bookId, fromReader = false) {
   openModal('About Document', `
     <div class="about-doc-hero">
       <div class="about-doc-cover">
-        ${book.coverUrl ? `<img src="${book.coverUrl}" alt="Cover">` : `<span style="font-family:var(--font-serif);font-size:2rem;color:var(--accent-gold);">প</span>`}
+        ${isSafeImageDataUrl(book.coverUrl) ? `<img src="${escapeHtml(book.coverUrl)}" alt="Cover">` : `<span style="font-family:var(--font-serif);font-size:2rem;color:var(--accent-gold);">প</span>`}
       </div>
       <div style="min-width:0;flex:1;">
         <div style="font-family:var(--font-serif);font-size:1.15rem;font-weight:700;line-height:1.35;">${escapeHtml(book.title)}</div>
@@ -1402,12 +1700,14 @@ async function openAboutDocumentModal(bookId, fromReader = false) {
     $('abFavBtn').addEventListener('click', async () => {
       book.favorite = !book.favorite;
       await db.put('books', book);
+      syncActiveBookRecord(book);
       await refreshAllViews();
       openAboutDocumentModal(book.id, fromReader);
     });
     $('abToReadBtn').addEventListener('click', async () => {
       book.status = 'to-read';
       await db.put('books', book);
+      syncActiveBookRecord(book);
       await refreshAllViews();
       showToast('Marked as To Read.');
       openAboutDocumentModal(book.id, fromReader);
@@ -1416,6 +1716,7 @@ async function openAboutDocumentModal(bookId, fromReader = false) {
       book.status = 'have-read';
       book.currentPage = book.totalPages || book.currentPage;
       await db.put('books', book);
+      syncActiveBookRecord(book);
       await refreshAllViews();
       showToast('Marked as Have Read.');
       openAboutDocumentModal(book.id, fromReader);
@@ -1458,13 +1759,12 @@ async function openAboutDocumentModal(bookId, fromReader = false) {
       closeModal();
     });
     $('abDelBtn').addEventListener('click', async () => {
-      await db.delete('books', book.id);
-      await db.delete('files', book.id);
-      await db.delete('searchIndex', book.id);
+      await db.deleteBookCascade(book.id);
+      state.openTabs = state.openTabs.filter((t) => t.id !== book.id);
       closeModal();
       if (fromReader) await closeReader();
       await refreshAllViews();
-      showToast('Book deleted.');
+      showToast('Book and all associated notes/edits deleted.');
     });
   }
 }
@@ -1523,14 +1823,30 @@ async function openEditBookModal(bookId) {
    IMMERSIVE READER CORE + OPEN TABS + CUSTOM TOOLS STRIP
    ========================================================= */
 async function openBookInReader(bookId, jumpToPage = null) {
+  if (state.aiSummaryAbortCtrl) { try { state.aiSummaryAbortCtrl.abort(); } catch {} state.aiSummaryAbortCtrl = null; }
   const token = ++state.openRequestToken;
   const ephemeral = state.ephemeralDocs.get(bookId);
   const book = ephemeral ? ephemeral.book : await db.get('books', bookId);
-  const fileRec = ephemeral ? ephemeral.file : await db.get('files', bookId);
+  let fileRec = ephemeral ? ephemeral.file : await db.get('files', bookId);
 
   if (!book) {
     showToast('Book record not found.');
     return;
+  }
+  if (book.inVault && !ephemeral) {
+    if (!vaultSession.isUnlocked()) {
+      proV4Suite?.openVaultAuthDialog(() => void openBookInReader(bookId, jumpToPage));
+      return;
+    }
+    try {
+      const decBuf = await vaultSession.decryptBookBinary(book.id);
+      if (decBuf) {
+        fileRec = { id: book.id, binary: decBuf, mime: 'application/pdf', fromVault: true };
+      }
+    } catch (err) {
+      showToast(`Vault decrypt failed: ${err.message}`);
+      return;
+    }
   }
   if (!fileRec) {
     // Book was offloaded to save local storage — prompt to re-select local file!
@@ -1556,7 +1872,12 @@ async function openBookInReader(bookId, jumpToPage = null) {
   state.activeFile = fileRec;
   state.isQuickMode = Boolean(book.ephemeral);
   state.currentPage = Math.max(1, Math.min(jumpToPage || book.currentPage || 1, book.totalPages || 1));
-  state.pageRotation = 0;
+  state.prefs.zoom = Number(book.zoom) > 0.5 ? Number(book.zoom) : 1.0;
+  state.pageRotation = Number(book.rotation) || 0;
+  state.jumpHistory = [];
+  state.visitedScrollPages = new Set([state.currentPage]);
+  updateJumpBackPill();
+  $('zoomLabel').textContent = `${Math.round(state.prefs.zoom * 100)}%`;
   state.reflowPdfMode = false;
   state.activeSearchQuery = '';
   state.activeSearchRegex = null;
@@ -1593,7 +1914,7 @@ async function openBookInReader(bookId, jumpToPage = null) {
         if (!book.ephemeral) await db.put('books', book);
       }
     } catch (err) {
-      if (token !== state.openRequestToken) return;
+      if (err?.cancelled || token !== state.openRequestToken) return;
       showToast(`Could not open PDF: ${err.message}`);
       closeReader();
       return;
@@ -1627,9 +1948,9 @@ function renderOpenDocTabs() {
   bar.classList.remove('hidden');
   strip.classList.add('with-tabs');
   bar.innerHTML = state.openTabs.map((t) => `
-    <div class="doc-tab-pill ${t.id === state.activeBook?.id ? 'active' : ''}" data-tab-open="${t.id}">
+    <div class="doc-tab-pill ${t.id === state.activeBook?.id ? 'active' : ''}" data-tab-open="${escapeHtml(String(t.id))}">
       <span class="tab-label">${escapeHtml(t.title)}</span>
-      <button type="button" data-tab-close="${t.id}" style="color:var(--text-muted);font-weight:700;">×</button>
+      <button type="button" data-tab-close="${escapeHtml(String(t.id))}" style="color:var(--text-muted);font-weight:700;">×</button>
     </div>
   `).join('');
 
@@ -1645,6 +1966,7 @@ function renderOpenDocTabs() {
       e.stopPropagation();
       const id = btn.dataset.tabClose;
       state.openTabs = state.openTabs.filter((t) => t.id !== id);
+      if (state.ephemeralDocs.has(id)) state.ephemeralDocs.delete(id);
       if (id === state.activeBook?.id) {
         if (state.openTabs.length) openBookInReader(state.openTabs[state.openTabs.length - 1].id);
         else closeReader();
@@ -1685,6 +2007,9 @@ async function triggerCustomTool(toolId) {
   if (toolId === 'rotate90') { handleOrientationAction('rotate90'); return; }
   if (toolId === 'reflow') { $('reflowToggleBtn').click(); renderCustomToolsStrip(); return; }
   if (toolId === 'organize') { openPageOrganizerModal(); return; }
+  if (toolId === 'ruler') { toggleReadingRuler(); renderCustomToolsStrip(); return; }
+  if (toolId === 'autoscroll') { toggleAutoScroll(); renderCustomToolsStrip(); return; }
+  if (toolId === 'snapshot') { shareCurrentPageSnapshot(); return; }
   if (toolId === 'note') {
     openFloatingStickyNote({ mode: 'new', selection: { page: state.currentPage, text: `Page ${state.currentPage} Note`, rectangles: [{ x: 0.08, y: 0.08, width: 0.14, height: 0.03 }] } });
     return;
@@ -1715,7 +2040,7 @@ async function triggerCustomTool(toolId) {
     text: 'Tap anywhere on the PDF page to add a text box.',
     ink: 'Draw directly on the page with your finger or mouse. Tap Draw again to stop.',
     image: 'Tap anywhere on the PDF page to insert an image.',
-    redact: 'Tap anywhere on the PDF page to place a permanent black redaction box.'
+    cover: 'Tap page to place a visual black cover box (NOTE: original PDF text remains in file; not for confidential redaction).'
   };
   if (tips[toolId]) showToast(tips[toolId], 3200);
 }
@@ -1770,7 +2095,7 @@ function openGoToPageModal() {
         const target = Number($('goToPageInput').value);
         if (target >= 1 && target <= total) {
           c();
-          goToPage(target);
+          goToPage(target, { recordHistory: true });
         }
       }
     }
@@ -1783,7 +2108,7 @@ function openGoToPageModal() {
       inp.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           const target = Number(inp.value);
-          if (target >= 1 && target <= total) { closeModal(); goToPage(target); }
+          if (target >= 1 && target <= total) { closeModal(); goToPage(target, { recordHistory: true }); }
         }
       });
     }
@@ -1808,10 +2133,14 @@ function promptPdfPassword(wrongPassword = false) {
 }
 
 async function closeReader() {
+  if (state.aiSummaryAbortCtrl) { try { state.aiSummaryAbortCtrl.abort(); } catch {} state.aiSummaryAbortCtrl = null; }
   ttsEngine.stop(false);
   $('ttsDock').classList.add('hidden');
   $('floatingNotePanel').classList.add('hidden');
   $('orientationBar').classList.add('hidden');
+  $('readingRuler')?.classList.add('hidden');
+  $('jumpBackPill')?.classList.add('hidden');
+  stopAutoScroll();
   closeStudioDrawer();
   hideSelectionPopover();
   stopReadingSessionTimer();
@@ -1819,8 +2148,16 @@ async function closeReader() {
   if (screen.orientation?.unlock) try { screen.orientation.unlock(); } catch {}
   state.touchLocked = false;
   $('touchLockShield').classList.add('hidden');
+  stopVoiceRecorder();
+  stopScannerCamera();
   await pdfCtrl.destroy();
   $('readerOverlay').classList.add('hidden');
+  // Release Quick Open (0-storage) ArrayBuffer from RAM on close (Finding #19)
+  if (state.activeBook?.ephemeral) {
+    const ephId = state.activeBook.id;
+    state.ephemeralDocs.delete(ephId);
+    state.openTabs = state.openTabs.filter((t) => t.id !== ephId);
+  }
   state.activeBook = null;
   state.activeFile = null;
   await refreshAllViews();
@@ -1884,25 +2221,51 @@ function updateReaderHeaderCounters() {
 
 async function persistCurrentPage() {
   if (!state.activeBook) return;
-  state.activeBook.currentPage = state.currentPage;
-  state.activeBook.lastReadAt = Date.now();
-  if (state.activeBook.totalPages > 0 && state.currentPage >= state.activeBook.totalPages) {
-    state.activeBook.status = 'have-read';
-  } else if (state.currentPage > 1) {
-    state.activeBook.status = 'reading';
+  if (state.activeBook.ephemeral) {
+    state.activeBook.currentPage = state.currentPage;
+    return;
   }
-  if (!state.activeBook.ephemeral) await db.put('books', state.activeBook);
+  const fresh = (await db.get('books', state.activeBook.id)) || state.activeBook;
+  const nextStatus = (fresh.totalPages > 0 && state.currentPage >= fresh.totalPages)
+    ? 'have-read'
+    : (state.currentPage > 1 && fresh.status !== 'have-read' ? 'reading' : fresh.status);
+  const merged = {
+    ...fresh,
+    currentPage: state.currentPage,
+    lastReadAt: Date.now(),
+    status: nextStatus
+  };
+  state.activeBook = merged;
+  await db.put('books', merged);
 }
 
-async function goToPage(pageNum) {
+function updateJumpBackPill() {
+  const pill = $('jumpBackPill');
+  if (!pill) return;
+  const last = state.jumpHistory[state.jumpHistory.length - 1];
+  if (last && state.activeBook && last !== state.currentPage) {
+    pill.textContent = `↩ Return to p.${last}`;
+    pill.classList.remove('hidden');
+  } else {
+    pill.classList.add('hidden');
+  }
+}
+
+async function goToPage(pageNum, { recordHistory = false } = {}) {
   if (!state.activeBook) return;
   const clamped = Math.max(1, Math.min(pageNum, state.activeBook.totalPages || 1));
+  if (recordHistory && Math.abs(clamped - state.currentPage) > 2) {
+    state.jumpHistory.push(state.currentPage);
+    if (state.jumpHistory.length > 10) state.jumpHistory.shift();
+  }
   if (clamped !== state.currentPage) {
     recordReadingActivity({ pagesTurned: 1 }).catch(() => {});
   }
+  clearActiveTextSelection();
   state.currentPage = clamped;
   await persistCurrentPage();
   updateReaderHeaderCounters();
+  updateJumpBackPill();
 
   if (state.activeBook.format === 'pdf' && state.prefs.layoutMode === 'vertical' && !state.reflowPdfMode) {
     const target = $('readerStage').querySelector(`.page-frame[data-page="${clamped}"]`);
@@ -1916,16 +2279,50 @@ async function goToPage(pageNum) {
 function stepPage(delta) {
   if (!state.activeBook) return;
   const step = state.prefs.layoutMode === 'spread' && !state.reflowPdfMode ? delta * 2 : delta;
-  goToPage(state.currentPage + step);
+  goToPage(state.currentPage + step, { recordHistory: false });
+}
+
+/**
+ * FIX #4 & #5: Instant 0ms GPU CSS preview zoom + debounced 220ms crisp Hi-DPI swap,
+ * automatically persisted per-PDF so EVERY page of the same PDF uses this exact zoom!
+ */
+function previewGpuZoom(targetZoom) {
+  $('zoomLabel').textContent = `${Math.round(targetZoom * 100)}%`;
+  const frames = $('readerStage').querySelectorAll('.page-frame, .reflow-page');
+  frames.forEach((frame) => {
+    const baseZoom = Number(frame.dataset.renderedZoom || state.prefs.zoom || 1);
+    const ratio = targetZoom / Math.max(0.2, baseZoom);
+    frame.style.transform = Math.abs(ratio - 1) > 0.005 ? `scale(${ratio.toFixed(4)})` : '';
+  });
+}
+
+function applyInstantZoom(targetZoom, immediate = false) {
+  const clamped = Math.max(0.6, Math.min(2.8, Number(targetZoom.toFixed(2))));
+  state.prefs.zoom = clamped;
+  previewGpuZoom(clamped);
+  persistBookViewState();
+  db.setSetting('prefs', state.prefs).catch(() => {});
+
+  if (state.zoomDebounceTimer) clearTimeout(state.zoomDebounceTimer);
+  const runCrispRender = () => {
+    state.zoomDebounceTimer = null;
+    if (!state.activeBook) return;
+    if (state.activeBook.format === 'pdf' && !state.reflowPdfMode && state.prefs.layoutMode !== 'vertical') {
+      // Zero-flicker in-place Hi-DPI refresh on existing page frames!
+      renderActiveDocument({ preserveFrames: true }).catch(() => {});
+    } else {
+      renderActiveDocument().catch(() => {});
+    }
+  };
+  if (immediate) runCrispRender();
+  else state.zoomDebounceTimer = setTimeout(runCrispRender, 220);
 }
 
 function adjustZoom(delta) {
-  state.prefs.zoom = Math.max(0.6, Math.min(2.8, Number((state.prefs.zoom + delta).toFixed(2))));
-  savePrefs();
-  renderActiveDocument();
+  applyInstantZoom(state.prefs.zoom + delta, false);
 }
 
-async function renderActiveDocument() {
+async function renderActiveDocument({ preserveFrames = false } = {}) {
   if (!state.activeBook) return;
   const stage = $('readerStage');
   const viewport = $('readerViewport');
@@ -1950,6 +2347,10 @@ async function renderActiveDocument() {
       onVisiblePageChange: (p) => {
         if (p !== state.currentPage) {
           state.currentPage = p;
+          if (!state.visitedScrollPages.has(p)) {
+            state.visitedScrollPages.add(p);
+            recordReadingActivity({ pagesTurned: 1 }).catch(() => {});
+          }
           persistCurrentPage();
           updateReaderHeaderCounters();
         }
@@ -1975,19 +2376,32 @@ async function renderActiveDocument() {
       pdfCtrl.disconnectObserver();
       stage.classList.remove('vertical-mode');
       stage.classList.toggle('spread-mode', isSpread);
-      stage.innerHTML = '';
 
       const pagesToShow = isSpread && state.currentPage < state.activeBook.totalPages
         ? [state.currentPage, state.currentPage + 1]
         : [state.currentPage];
 
-      for (const p of pagesToShow) {
-        const frame = document.createElement('div');
-        frame.className = 'page-frame';
-        frame.dataset.page = String(p);
-        stage.appendChild(frame);
-        await pdfCtrl.renderPageIntoFrame(frame, p, commonOpts);
+      const existingFrames = Array.from(stage.querySelectorAll('.page-frame'));
+      const canReuse = preserveFrames &&
+        existingFrames.length === pagesToShow.length &&
+        existingFrames.every((el, idx) => Number(el.dataset.page) === pagesToShow[idx]);
+
+      if (canReuse) {
+        for (let i = 0; i < pagesToShow.length; i++) {
+          await pdfCtrl.renderPageIntoFrame(existingFrames[i], pagesToShow[i], commonOpts);
+        }
+      } else {
+        stage.innerHTML = '';
+        for (const p of pagesToShow) {
+          const frame = document.createElement('div');
+          frame.className = 'page-frame';
+          frame.dataset.page = String(p);
+          stage.appendChild(frame);
+          await pdfCtrl.renderPageIntoFrame(frame, p, commonOpts);
+        }
       }
+      // Quietly pre-render next & previous pages in background for instant page turns!
+      pdfCtrl.schedulePrewarm(state.currentPage, commonOpts);
     }
     return;
   }
@@ -2006,6 +2420,8 @@ async function renderActiveDocument() {
   const pageEl = document.createElement('article');
   pageEl.className = 'reflow-page';
   pageEl.dataset.page = String(state.currentPage);
+  pageEl.dataset.rotation = '0';
+  pageEl.dataset.renderedZoom = String(state.prefs.zoom);
   pageEl.style.transform = state.prefs.zoom !== 1 ? `scale(${state.prefs.zoom})` : '';
   pageEl.style.transformOrigin = 'top center';
   pageEl.innerHTML = `
@@ -2076,9 +2492,9 @@ function renderEditsIntoFrame(frameEl) {
       } else if (tool === 'stamp') {
         await addPdfEditItem({ page, kind: 'stamp', x, y, text: editMgr.pendingStampText, color: '#c83e37' });
         setActiveEditorTool(null);
-      } else if (tool === 'redact') {
-        await addPdfEditItem({ page, kind: 'redaction', x, y, width: 0.32, height: 0.045 });
-        showToast('Redaction box placed. Drag to adjust; flattened permanently on Export.');
+      } else if (tool === 'cover') {
+        await addPdfEditItem({ page, kind: 'cover', x, y, width: 0.32, height: 0.045 });
+        showToast('Visual cover box placed (overlay only — not secure redaction for confidential data).', 3600);
       }
     }
   });
@@ -2144,7 +2560,7 @@ async function openSignaturePadModal() {
       <div style="margin-top:12px;">
         <div class="eyebrow" style="margin-bottom:6px;">Saved Signatures</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
-          ${savedSigs.map((s) => `<button type="button" class="btn btn-ghost btn-sm" data-use-sig="${s.id}" style="padding:4px;"><img src="${s.dataUrl}" style="height:34px;background:#fff;border-radius:4px;"></button>`).join('')}
+          ${savedSigs.filter((s) => isSafeImageDataUrl(s.dataUrl)).map((s) => `<button type="button" class="btn btn-ghost btn-sm" data-use-sig="${escapeHtml(String(s.id))}" style="padding:4px;"><img src="${escapeHtml(s.dataUrl)}" alt="Signature" style="height:34px;background:#fff;border-radius:4px;"></button>`).join('')}
         </div>
       </div>
     ` : ''}
@@ -2224,15 +2640,15 @@ function openStampPickerModal() {
 }
 
 function openVoiceNoteRecorderModal() {
-  let recorder = null;
   let chunks = [];
   let recordedDataUrl = null;
+  const targetPage = state.currentPage;
 
   openModal('Attach Voice Note to Page', `
-    <p style="font-size:0.84rem;color:var(--text-secondary);margin-top:0;">Record a short spoken note and pin it onto Page ${state.currentPage}.</p>
+    <p style="font-size:0.84rem;color:var(--text-secondary);margin-top:0;">Record a short spoken note and pin it onto Page ${targetPage}.</p>
     <div class="field-group">
       <label class="field-label">Note Label</label>
-      <input id="voiceNoteLabel" class="text-input" value="Voice Note (Pg ${state.currentPage})">
+      <input id="voiceNoteLabel" class="text-input" value="Voice Note (Pg ${targetPage})">
     </div>
     <div style="display:flex;gap:8px;align-items:center;">
       <button id="recStartBtn" class="btn btn-primary btn-sm" type="button">● Record</button>
@@ -2241,12 +2657,13 @@ function openVoiceNoteRecorderModal() {
     </div>
     <audio id="recPreview" controls class="hidden" style="width:100%;margin-top:10px;"></audio>
   `, [
-    { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => { try { recorder?.stop(); } catch {} c(); } },
+    { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => { stopVoiceRecorder(); c(); } },
     {
       label: 'Pin Voice Note', cls: 'btn-gold', onClick: async (c) => {
+        stopVoiceRecorder();
         if (!recordedDataUrl) { showToast('Record a voice note first.'); return; }
         await addPdfEditItem({
-          page: state.currentPage,
+          page: targetPage,
           kind: 'audio',
           x: 0.72,
           y: 0.12,
@@ -2259,21 +2676,35 @@ function openVoiceNoteRecorderModal() {
     }
   ]);
 
+  const sessionId = state.modalSessionId;
+
   $('recStartBtn').addEventListener('click', async () => {
     try {
+      stopVoiceRecorder();
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      recorder = new MediaRecorder(stream);
+      if (state.modalSessionId !== sessionId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      state.activeVoiceStream = stream;
+      const recorder = new MediaRecorder(stream);
+      state.activeVoiceRecorder = recorder;
       chunks = [];
       recorder.ondataavailable = (ev) => { if (ev.data.size) chunks.push(ev.data); };
       recorder.onstop = () => {
         stream.getTracks().forEach((t) => t.stop());
-        const blob = new Blob(chunks, { type: 'audio/webm' });
+        if (state.activeVoiceStream === stream) state.activeVoiceStream = null;
+        if (state.activeVoiceRecorder === recorder) state.activeVoiceRecorder = null;
+        if (state.modalSessionId !== sessionId || !chunks.length) return;
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
         const reader = new FileReader();
         reader.onload = () => {
+          if (state.modalSessionId !== sessionId) return;
           recordedDataUrl = reader.result;
-          $('recPreview').src = recordedDataUrl;
-          $('recPreview').classList.remove('hidden');
-          $('recStatus').textContent = 'Recorded ✓';
+          const prev = $('recPreview');
+          if (prev) { prev.src = recordedDataUrl; prev.classList.remove('hidden'); }
+          const st = $('recStatus');
+          if (st) st.textContent = 'Recorded ✓';
         };
         reader.readAsDataURL(blob);
       };
@@ -2282,13 +2713,15 @@ function openVoiceNoteRecorderModal() {
       $('recStopBtn').disabled = false;
       $('recStatus').textContent = 'Recording…';
     } catch (err) {
-      $('recStatus').textContent = `Mic blocked: ${err.message}`;
+      if ($('recStatus')) $('recStatus').textContent = `Mic blocked: ${err.message}`;
     }
   });
   $('recStopBtn').addEventListener('click', () => {
-    if (recorder && recorder.state !== 'inactive') recorder.stop();
-    $('recStartBtn').disabled = false;
-    $('recStopBtn').disabled = true;
+    if (state.activeVoiceRecorder && state.activeVoiceRecorder.state !== 'inactive') {
+      state.activeVoiceRecorder.stop();
+    }
+    if ($('recStartBtn')) $('recStartBtn').disabled = false;
+    if ($('recStopBtn')) $('recStopBtn').disabled = true;
   });
 }
 
@@ -2361,6 +2794,10 @@ function setReaderChrome(visible) {
   $('customToolsStrip').classList.toggle('chrome-hidden', !visible);
   $('docTabsBar').classList.toggle('chrome-hidden', !visible);
   $('minimalProgressBar').classList.toggle('visible', !visible);
+  $('floatingRail').classList.toggle('chrome-open', visible);
+  const orientOpen = !$('orientationBar').classList.contains('hidden');
+  $('floatingRail').classList.toggle('orient-open', visible && orientOpen);
+  $('autoScrollDock')?.classList.toggle('chrome-open', visible);
 }
 
 function flashTapIndicator(side, symbol) {
@@ -2382,25 +2819,63 @@ function bindReaderGestures() {
   vp.addEventListener('click', (e) => {
     if (state.touchLocked || editMgr.activeTool) return;
     if (e.target.closest('.ann-hit') || e.target.closest('.editor-item') || e.target.closest('button') || e.target.closest('a')) return;
+
+    // If selection popover is open and user taps outside it, deselect text cleanly without flipping pages
+    const popVisible = !$('selectionPopover').classList.contains('hidden');
     const sel = window.getSelection();
-    if (sel && sel.toString().trim().length > 0) return;
+    const hasSelText = Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+    if (popVisible) {
+      // Ignore the immediate synthetic click that follows a mouse drag selection
+      if (Date.now() - (state._lastSelectionShownAt || 0) < 350) return;
+      clearActiveTextSelection();
+      return;
+    }
+    if (hasSelText) return;
+
+    // Hit-test existing geometric highlights (needed because PDF .text-layer sits above SVG layer!)
+    const pageEl = e.target.closest('.page-frame, .reflow-page');
+    if (pageEl) {
+      const hitAnn = findAnnotationAtPoint(pageEl, e.clientX, e.clientY);
+      if (hitAnn) {
+        openAnnotationDetailModal(hitAnn);
+        return;
+      }
+    }
 
     const now = Date.now();
     if (now - lastTapTime < 280) {
       lastTapTime = 0;
-      state.prefs.zoom = state.prefs.zoom > 1.15 ? 1.0 : 1.55;
-      savePrefs();
-      renderActiveDocument();
-      showToast(`Zoom ${Math.round(state.prefs.zoom * 100)}%`);
+      const nextZ = state.prefs.zoom > 1.15 ? 1.0 : 1.55;
+      applyInstantZoom(nextZ, false);
+      showToast(`Zoom ${Math.round(nextZ * 100)}%`);
       return;
     }
     lastTapTime = now;
 
+    // Always evaluate tap zones against the screen viewport rect (works reliably before AND after zoom!)
+    // AND automatically rotate tap zones when the page is rotated 90° / 180° / 270°!
     const rect = vp.getBoundingClientRect();
-    const relX = (e.clientX - rect.left) / rect.width;
+    const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const relY = (e.clientY - rect.top) / Math.max(1, rect.height);
     if (state.prefs.tapZonesEnabled && (state.prefs.layoutMode !== 'vertical' || state.reflowPdfMode)) {
-      if (relX < 0.28) { stepPage(-1); flashTapIndicator('left', '‹ Prev'); return; }
-      if (relX > 0.72) { stepPage(1); flashTapIndicator('right', 'Next ›'); return; }
+      const rot = state.reflowPdfMode ? 0 : ((state.pageRotation % 360) + 360) % 360;
+      let action = 'center';
+      if (rot === 90) {
+        if (relY < 0.28) action = 'prev';
+        else if (relY > 0.72) action = 'next';
+      } else if (rot === 270) {
+        if (relY > 0.72) action = 'prev';
+        else if (relY < 0.28) action = 'next';
+      } else if (rot === 180) {
+        if (relX > 0.72) action = 'prev';
+        else if (relX < 0.28) action = 'next';
+      } else {
+        if (relX < 0.28) action = 'prev';
+        else if (relX > 0.72) action = 'next';
+      }
+
+      if (action === 'prev') { stepPage(-1); flashTapIndicator('left', '‹ Prev'); return; }
+      if (action === 'next') { stepPage(1); flashTapIndicator('right', 'Next ›'); return; }
     }
     setReaderChrome(!state.chromeVisible);
   });
@@ -2420,48 +2895,70 @@ function bindReaderGestures() {
     if (state.touchLocked || editMgr.activeTool === 'ink') return;
     if (e.touches.length === 2 && pinchStartDist > 0) {
       const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-      const nextZoom = Math.max(0.6, Math.min(2.6, pinchStartZoom * (dist / pinchStartDist)));
-      $('zoomLabel').textContent = `${Math.round(nextZoom * 100)}%`;
+      const nextZoom = Math.max(0.6, Math.min(2.8, pinchStartZoom * (dist / pinchStartDist)));
       state._pendingPinchZoom = Number(nextZoom.toFixed(2));
+      // Instant 60fps GPU preview live under your fingers!
+      previewGpuZoom(state._pendingPinchZoom);
     }
   }, { passive: true });
 
   vp.addEventListener('touchend', (e) => {
     if (state.touchLocked || editMgr.activeTool === 'ink') return;
     if (state._pendingPinchZoom) {
-      state.prefs.zoom = state._pendingPinchZoom;
+      const z = state._pendingPinchZoom;
       state._pendingPinchZoom = null;
       pinchStartDist = 0;
-      savePrefs();
-      renderActiveDocument();
+      applyInstantZoom(z, false);
       return;
     }
-    if (state.panLocked || (state.prefs.layoutMode === 'vertical' && !state.reflowPdfMode)) return;
+    // Disable swipe page-turn while deeply zoomed in so panning never accidentally flips pages
+    if (state.panLocked || state.prefs.zoom > 1.15 || (state.prefs.layoutMode === 'vertical' && !state.reflowPdfMode)) return;
     if (e.changedTouches.length === 1) {
       const dx = e.changedTouches[0].clientX - touchStartX;
       const dy = e.changedTouches[0].clientY - touchStartY;
       const sel = window.getSelection();
       if (sel && sel.toString().trim()) return;
-      if (Math.abs(dx) > 68 && Math.abs(dx) > Math.abs(dy) * 1.6) {
-        stepPage(dx < 0 ? 1 : -1);
+      const rot = state.reflowPdfMode ? 0 : ((state.pageRotation % 360) + 360) % 360;
+      if (rot === 90 || rot === 270) {
+        if (Math.abs(dy) > 68 && Math.abs(dy) > Math.abs(dx) * 1.5) {
+          stepPage(rot === 90 ? (dy < 0 ? 1 : -1) : (dy > 0 ? 1 : -1));
+        }
+      } else if (Math.abs(dx) > 68 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+        stepPage(rot === 180 ? (dx > 0 ? 1 : -1) : (dx < 0 ? 1 : -1));
       }
     }
   }, { passive: true });
 
+  const syncSelectionPopover = () => {
+    if ($('readerOverlay').classList.contains('hidden') || state.touchLocked || editMgr.activeTool) return;
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+      if (!$('selectionPopover').classList.contains('hidden')) {
+        hideSelectionPopover();
+      }
+      return;
+    }
+    const anchorNode = sel.anchorNode;
+    const containerEl = (anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement)?.closest('.page-frame, .reflow-page');
+    if (!containerEl) return;
+
+    const geo = captureSelectionGeometry(sel, containerEl);
+    if (!geo) return;
+    state.activeSelection = geo;
+    state._lastSelectionShownAt = Date.now();
+    showSelectionPopover(sel.getRangeAt(0).getBoundingClientRect());
+  };
+
+  let selChangeTimer = null;
+  document.addEventListener('selectionchange', () => {
+    if ($('readerOverlay').classList.contains('hidden') || state.touchLocked || editMgr.activeTool) return;
+    clearTimeout(selChangeTimer);
+    selChangeTimer = setTimeout(syncSelectionPopover, 180);
+  });
+
   const handleSelectionEnd = () => {
     if ($('readerOverlay').classList.contains('hidden') || state.touchLocked || editMgr.activeTool) return;
-    setTimeout(() => {
-      const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || !sel.toString().trim()) return;
-      const anchorNode = sel.anchorNode;
-      const containerEl = (anchorNode?.nodeType === 1 ? anchorNode : anchorNode?.parentElement)?.closest('.page-frame, .reflow-page');
-      if (!containerEl) return;
-
-      const geo = captureSelectionGeometry(sel, containerEl);
-      if (!geo) return;
-      state.activeSelection = geo;
-      showSelectionPopover(sel.getRangeAt(0).getBoundingClientRect());
-    }, 60);
+    setTimeout(syncSelectionPopover, 70);
   };
   vp.addEventListener('mouseup', handleSelectionEnd);
   vp.addEventListener('touchend', handleSelectionEnd);
@@ -2519,6 +3016,139 @@ function hideSelectionPopover() {
   state.activeSelection = null;
 }
 
+function clearActiveTextSelection() {
+  try {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) sel.removeAllRanges();
+  } catch {}
+  hideSelectionPopover();
+}
+
+function findAnnotationAtPoint(pageEl, clientX, clientY) {
+  if (!pageEl || !state.activeAnnotations.length) return null;
+  const rect = pageEl.getBoundingClientRect();
+  if (rect.width < 10 || rect.height < 10) return null;
+  const rx = (clientX - rect.left) / rect.width;
+  const ry = (clientY - rect.top) / rect.height;
+  const pageNum = Number(pageEl.dataset.page || 1);
+  const pageRot = Number(pageEl.dataset.rotation || 0);
+  const pad = 0.014;
+
+  for (let i = state.activeAnnotations.length - 1; i >= 0; i--) {
+    const ann = state.activeAnnotations[i];
+    if (Number(ann.page) !== pageNum) continue;
+    for (const raw of (ann.rectangles || [])) {
+      const r = rotateRect(raw, pageRot);
+      if (rx >= r.x - pad && rx <= r.x + r.width + pad && ry >= r.y - pad && ry <= r.y + r.height + pad) {
+        return ann;
+      }
+    }
+  }
+  return null;
+}
+
+/* =========================================================
+   UNIQUE PRO READING FEATURES: FOCUS RULER, AUTO-SCROLL,
+   PAGE SNAPSHOT SHARE & TAP-ZONE VISUAL GUIDE
+   ========================================================= */
+function toggleReadingRuler() {
+  state.prefs.readingRulerEnabled = !state.prefs.readingRulerEnabled;
+  savePrefs();
+  showToast(state.prefs.readingRulerEnabled ? 'Focus Reading Ruler ON — drag the right tab up/down.' : 'Focus Reading Ruler OFF.');
+}
+
+function setupReadingRulerDrag() {
+  const ruler = $('readingRuler');
+  const handle = $('readingRulerHandle');
+  if (!ruler || !handle) return;
+  let dragging = false;
+  handle.addEventListener('pointerdown', (e) => {
+    e.stopPropagation();
+    dragging = true;
+    handle.setPointerCapture(e.pointerId);
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!dragging) return;
+    const pct = Math.max(8, Math.min(86, (e.clientY / window.innerHeight) * 100));
+    ruler.style.top = `${pct}%`;
+  });
+  handle.addEventListener('pointerup', () => { dragging = false; });
+}
+
+function toggleAutoScroll() {
+  if (!$('autoScrollDock').classList.contains('hidden')) {
+    stopAutoScroll();
+    return;
+  }
+  $('autoScrollDock').classList.remove('hidden');
+  $('autoScrollDock').classList.toggle('chrome-open', state.chromeVisible);
+  resumeAutoScroll();
+  showToast('Hands-free Auto-Scroll started.');
+}
+
+function resumeAutoScroll() {
+  state.autoScrollActive = true;
+  $('autoScrollToggleBtn').textContent = 'Pause';
+  const vp = $('readerViewport');
+  let lastTs = performance.now();
+  const tick = (now) => {
+    if (!state.autoScrollActive) return;
+    const dt = Math.min(50, now - lastTs);
+    lastTs = now;
+    vp.scrollTop += (state.autoScrollSpeed * dt) * 0.06;
+    if (vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 2 && state.activeBook && state.currentPage < state.activeBook.totalPages && state.prefs.layoutMode !== 'vertical') {
+      stepPage(1);
+    }
+    state.autoScrollRaf = requestAnimationFrame(tick);
+  };
+  state.autoScrollRaf = requestAnimationFrame(tick);
+}
+
+function pauseAutoScroll() {
+  state.autoScrollActive = false;
+  if (state.autoScrollRaf) cancelAnimationFrame(state.autoScrollRaf);
+  state.autoScrollRaf = null;
+  if ($('autoScrollToggleBtn')) $('autoScrollToggleBtn').textContent = 'Resume';
+}
+
+function stopAutoScroll() {
+  pauseAutoScroll();
+  $('autoScrollDock')?.classList.add('hidden');
+}
+
+function showTapZoneGuidePreview() {
+  const guide = $('tapZoneGuide');
+  if (!guide) return;
+  const rot = state.reflowPdfMode ? 0 : ((state.pageRotation % 360) + 360) % 360;
+  guide.classList.remove('hidden', 'rotated-90', 'rotated-180', 'rotated-270');
+  if (rot === 90) guide.classList.add('rotated-90');
+  else if (rot === 180) guide.classList.add('rotated-180');
+  else if (rot === 270) guide.classList.add('rotated-270');
+  setTimeout(() => guide.classList.add('hidden'), 2200);
+}
+
+async function shareCurrentPageSnapshot() {
+  if (!state.activeBook || state.activeBook.format !== 'pdf') return;
+  const frame = $('readerStage').querySelector(`.page-frame[data-page="${state.currentPage}"]`);
+  const blob = await pdfCtrl.capturePageSnapshotBlob(frame, state.activeAnnotations);
+  if (!blob) { showToast('Render page first to take a snapshot.'); return; }
+  const fname = `${state.activeBook.title.replace(/[^\p{L}\p{N}_-]+/gu, '_').slice(0, 32)}_p${state.currentPage}.png`;
+  const file = new File([blob], fname, { type: 'image/png' });
+  if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ title: `${state.activeBook.title} (Page ${state.currentPage})`, files: [file] });
+      return;
+    } catch (err) {
+      if (err?.name === 'AbortError') return;
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = fname; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  showToast(`Saved Page ${state.currentPage} snapshot PNG!`);
+}
+
 /* =========================================================
    GEOMETRIC ANNOTATIONS, QUOTES & QUOTE CARD STUDIO
    ========================================================= */
@@ -2552,6 +3182,7 @@ async function createAnnotationFromSelection({ type = 'highlight', color = 'gold
 
 function openAnnotationDetailModal(ann) {
   const bookTitle = state.activeBook?.title || 'Book';
+  const bookAuthor = state.activeBook?.author || '';
   const colorOpts = Object.keys(COLOR_PALETTE).map((k) =>
     `<option value="${k}" ${ann.color === k ? 'selected' : ''}>${COLOR_PALETTE[k].label}</option>`
   ).join('');
@@ -2560,8 +3191,14 @@ function openAnnotationDetailModal(ann) {
     <div class="quote-text" style="border-left:4px solid ${(COLOR_PALETTE[ann.color] || COLOR_PALETTE.gold).stroke};padding-left:12px;margin-bottom:14px;">
       “${escapeHtml(ann.text)}”
     </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;">
+      <button id="annQuickCopyBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="copy"></span> Copy</button>
+      <button id="annQuickShareBtn" class="btn btn-gold btn-sm" type="button"><span data-icon="share"></span> Share</button>
+      <button id="annQuickCardBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="image"></span> Quote Card</button>
+      <button id="annQuickFloatBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="note"></span> Floating Reply</button>
+    </div>
     <div class="field-group">
-      <label class="field-label">Color</label>
+      <label class="field-label">Highlight Color</label>
       <select id="editAnnColor" class="select-input">${colorOpts}</select>
     </div>
     <div class="field-group">
@@ -2570,7 +3207,7 @@ function openAnnotationDetailModal(ann) {
     </div>
   `, [
     {
-      label: 'Delete', cls: 'btn-danger', onClick: async (c) => {
+      label: 'Unhighlight / Delete', cls: 'btn-danger', onClick: async (c) => {
         await db.delete('annotations', ann.id);
         state.activeAnnotations = state.activeAnnotations.filter((x) => x.id !== ann.id);
         const pageEl = $('readerStage').querySelector(`[data-page="${ann.page}"]`);
@@ -2578,21 +3215,10 @@ function openAnnotationDetailModal(ann) {
         updateReaderHeaderCounters();
         c();
         renderQuotesDirectory();
-        showToast('Annotation deleted.');
+        showToast('Highlight removed.');
       }
     },
-    {
-      label: 'Reply / Floating', cls: 'btn-ghost', onClick: (c) => {
-        c();
-        openFloatingStickyNote({ mode: 'edit', ann });
-      }
-    },
-    {
-      label: 'Quote Card', cls: 'btn-gold', onClick: (c) => {
-        c();
-        openQuoteCardModal({ text: ann.text, note: ann.note, bookTitle, author: state.activeBook?.author || '', page: ann.page, color: ann.color });
-      }
-    },
+    { label: 'Close', cls: 'btn-ghost', onClick: (c) => c() },
     {
       label: 'Save', cls: 'btn-primary', onClick: async (c) => {
         ann.color = $('editAnnColor').value;
@@ -2603,10 +3229,24 @@ function openAnnotationDetailModal(ann) {
         if (pageEl) renderAnnotationsOnPage(pageEl, state.activeAnnotations, openAnnotationDetailModal);
         c();
         renderQuotesDirectory();
-        showToast('Annotation updated.');
+        showToast('Quote updated.');
       }
     }
   ]);
+
+  $('annQuickCopyBtn')?.addEventListener('click', () => copyQuoteText(ann.text, bookTitle, ann.page, ann.note));
+  $('annQuickShareBtn')?.addEventListener('click', () => {
+    closeModal();
+    shareQuoteText(ann.text, bookTitle, ann.page, ann.note, bookAuthor);
+  });
+  $('annQuickCardBtn')?.addEventListener('click', () => {
+    closeModal();
+    openQuoteCardModal({ text: ann.text, note: ann.note, bookTitle, author: bookAuthor, page: ann.page, color: ann.color });
+  });
+  $('annQuickFloatBtn')?.addEventListener('click', () => {
+    closeModal();
+    openFloatingStickyNote({ mode: 'edit', ann });
+  });
 }
 
 function openQuoteCardModal(payload) {
@@ -2614,6 +3254,34 @@ function openQuoteCardModal(payload) {
     <canvas id="quoteCardCanvas" class="quote-canvas-preview"></canvas>
   `, [
     { label: 'Close', cls: 'btn-ghost', onClick: (c) => c() },
+    {
+      label: 'Share Image', cls: 'btn-gold', onClick: async () => {
+        const canvas = $('quoteCardCanvas');
+        if (!canvas) return;
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!blob) return;
+        const file = new File([blob], `porashona-quote-p${payload.page}.png`, { type: 'image/png' });
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({
+              title: payload.bookTitle || 'পড়াশোনা Quote Card',
+              text: formatQuoteString(payload.text, payload.bookTitle, payload.page, payload.note),
+              files: [file]
+            });
+            return;
+          } catch (err) {
+            if (err?.name === 'AbortError') return;
+          }
+        }
+        // Fallback: download PNG if browser cannot share image files directly
+        const link = document.createElement('a');
+        link.download = file.name;
+        link.href = URL.createObjectURL(blob);
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 4000);
+        showToast('Direct image share unavailable — downloaded PNG card.');
+      }
+    },
     {
       label: 'Download PNG', cls: 'btn-primary', onClick: () => {
         const canvas = $('quoteCardCanvas');
@@ -2631,18 +3299,80 @@ function openQuoteCardModal(payload) {
   });
 }
 
-async function copyQuoteText(text, bookTitle = '', page = 1) {
-  const formatted = `“${text}”\n— ${bookTitle || 'পড়াশোনা'} (Page ${page})`;
-  try { await navigator.clipboard.writeText(formatted); showToast('Quote copied.'); }
-  catch { showToast('Clipboard blocked by browser.'); }
+function formatQuoteString(text, bookTitle = '', page = 1, note = '') {
+  let out = `“${String(text || '').trim()}”
+— ${bookTitle || 'পড়াশোনা'} (Page ${page})`;
+  if (note && String(note).trim()) out += `
+
+Note: ${String(note).trim()}`;
+  return out;
 }
 
-async function shareQuoteText(text, bookTitle = '', page = 1) {
-  const formatted = `“${text}”\n— ${bookTitle || 'পড়াশোনা'} (Page ${page})`;
-  if (navigator.share) {
-    try { await navigator.share({ title: bookTitle || 'পড়াশোনা Quote', text: formatted }); return; } catch {}
+async function copyTextReliably(plainText) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(plainText);
+      return true;
+    }
+  } catch {}
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = plainText;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, plainText.length);
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return Boolean(ok);
+  } catch {
+    return false;
   }
-  await copyQuoteText(text, bookTitle, page);
+}
+
+async function copyQuoteText(text, bookTitle = '', page = 1, note = '') {
+  const formatted = formatQuoteString(text, bookTitle, page, note);
+  const ok = await copyTextReliably(formatted);
+  showToast(ok ? 'Quote copied to clipboard.' : 'Could not access clipboard.');
+}
+
+async function shareQuoteText(text, bookTitle = '', page = 1, note = '', author = '') {
+  const formatted = formatQuoteString(text, bookTitle, page, note);
+  if (typeof navigator.share === 'function') {
+    try {
+      await navigator.share({ title: bookTitle || 'পড়াশোনা Quote', text: formatted });
+      return;
+    } catch (err) {
+      // User closed the native share sheet — do not fall back or show an error
+      if (err?.name === 'AbortError') return;
+    }
+  }
+  // Reliable fallback share sheet (WhatsApp, Email, Copy, or Quote Card PNG)
+  const waUrl = `https://wa.me/?text=${encodeURIComponent(formatted)}`;
+  const mailUrl = `mailto:?subject=${encodeURIComponent(bookTitle || 'পড়াশোনা Quote')}&body=${encodeURIComponent(formatted)}`;
+  openModal('Share Quote', `
+    <div class="field-group">
+      <label class="field-label">Formatted Quote</label>
+      <textarea id="shareFallbackTextarea" rows="4" class="textarea-input" readonly>${escapeHtml(formatted)}</textarea>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <a class="btn btn-primary btn-sm" href="${waUrl}" target="_blank" rel="noopener">WhatsApp ↗</a>
+      <a class="btn btn-ghost btn-sm" href="${mailUrl}">Email ↗</a>
+      <button id="shareFallbackCopyBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="copy"></span> Copy Text</button>
+      <button id="shareFallbackCardBtn" class="btn btn-gold btn-sm" type="button"><span data-icon="image"></span> Share PNG Card</button>
+    </div>
+  `, [{ label: 'Close', cls: 'btn-ghost', onClick: (c) => c() }]);
+
+  $('shareFallbackCopyBtn')?.addEventListener('click', async () => {
+    const ok = await copyTextReliably(formatted);
+    showToast(ok ? 'Quote copied!' : 'Select and copy the text above.');
+  });
+  $('shareFallbackCardBtn')?.addEventListener('click', () => {
+    closeModal();
+    openQuoteCardModal({ text, note, bookTitle: bookTitle || 'পড়াশোনা', author, page, color: 'gold' });
+  });
 }
 
 /* =========================================================
@@ -2711,25 +3441,37 @@ function openScannerStudioModal() {
 
   $('scanFilterSel').addEventListener('change', (e) => { filterMode = e.target.value; });
   $('scanUploadBtn').addEventListener('click', () => $('scanPhotoInput').click());
+  const scannerSessionId = state.modalSessionId;
+
   $('scanPhotoInput').addEventListener('change', async (e) => {
     const files = Array.from(e.target.files || []);
+    e.target.value = '';
     for (const f of files) {
-      const img = await createImageBitmap(f);
-      const c = document.createElement('canvas');
-      c.width = img.width; c.height = img.height;
-      c.getContext('2d').drawImage(img, 0, 0);
-      const enhanced = enhanceScanCanvas(c, filterMode);
-      captured.push(enhanced.toDataURL('image/jpeg', 0.85));
+      try {
+        // Downscale to <=1800px BEFORE contrast filter to keep phone RAM low (Findings #11 & #22)
+        const norm = await normalizeImageToDataUrl(f, { maxDim: 1800, preferPng: false });
+        const enhanced = enhanceScanCanvas(norm.canvas, filterMode);
+        captured.push(enhanced.toDataURL('image/jpeg', 0.85));
+      } catch (err) {
+        showToast(`Skipped unreadable image: ${err.message}`);
+      }
     }
     renderStrip();
   });
 
   navigator.mediaDevices?.getUserMedia({ video: { facingMode: 'environment' } }).then((stream) => {
+    if (state.modalSessionId !== scannerSessionId) {
+      // Modal was closed while camera permission was pending — stop immediately! (Finding #13)
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     state.scannerStream = stream;
     const vid = $('scannerVideo');
     if (vid) vid.srcObject = stream;
   }).catch(() => {
-    showToast('Camera unavailable — tap Add Photos to scan from gallery.');
+    if (state.modalSessionId === scannerSessionId) {
+      showToast('Camera unavailable — tap Add Photos to scan from gallery.');
+    }
   });
 
   $('scanSnapBtn').addEventListener('click', () => {
@@ -2819,7 +3561,7 @@ async function openMergePdfsModal() {
     <div style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;margin-bottom:12px;">
       ${books.length ? books.map((b) => `
         <label style="display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;background:var(--bg-surface-2);font-size:0.84rem;cursor:pointer;">
-          <input type="checkbox" class="merge-pdf-chk" value="${b.id}">
+          <input type="checkbox" class="merge-pdf-chk" value="${escapeHtml(String(b.id))}">
           <span>${escapeHtml(b.title)} (${b.totalPages}p)</span>
         </label>
       `).join('') : '<div class="empty-state">Import at least 2 PDFs into your library first.</div>'}
@@ -3044,25 +3786,52 @@ async function handleTtsPageComplete() {
 
 async function runOcrOnCurrentPage() {
   if (!state.activeBook || state.activeBook.format !== 'pdf') return;
-  const frame = $('readerStage').querySelector(`.page-frame[data-page="${state.currentPage}"]`);
+  // Capture immutable target context BEFORE awaiting OCR (Finding #4)
+  const targetBookId = state.activeBook.id;
+  const targetPage = state.currentPage;
+  const targetToken = state.openRequestToken;
+  const frame = $('readerStage').querySelector(`.page-frame[data-page="${targetPage}"]`);
   const canvas = frame?.querySelector('canvas.pdf-canvas');
   if (!canvas) return;
+
+  // Snapshot canvas bitmap so page changes during OCR never corrupt input
+  const snap = document.createElement('canvas');
+  snap.width = canvas.width;
+  snap.height = canvas.height;
+  snap.getContext('2d').drawImage(canvas, 0, 0);
+
+  const btn = $('ocrPageFloatBtn');
   try {
-    const btn = $('ocrPageFloatBtn');
     btn.disabled = true;
-    const text = await searchEngine.runOcrOnCanvas(canvas, (s) => { btn.textContent = s; });
-    btn.disabled = false;
-    btn.innerHTML = `${iconHtml('scan')} OCR Done`;
-    if (text) {
-      pdfCtrl.setOcrPageText(state.currentPage, text);
-      await searchEngine.updatePageInIndex(state.activeBook.id, state.currentPage, text);
-      showToast(`OCR extracted ${text.length} chars — now searchable, reflowable & readable via TTS!`);
+    const text = await searchEngine.runOcrOnCanvas(snap, (s) => {
+      if (state.openRequestToken === targetToken && state.currentPage === targetPage) {
+        btn.textContent = s;
+      }
+    });
+    const stillSameBook = state.openRequestToken === targetToken && state.activeBook?.id === targetBookId;
+    const stillSamePage = stillSameBook && state.currentPage === targetPage;
+    if (stillSamePage) {
+      btn.disabled = false;
+      btn.innerHTML = `${iconHtml('scan')} OCR Done`;
     } else {
-      showToast('OCR completed, no text detected.');
+      btn.disabled = false;
+      btn.innerHTML = `${iconHtml('scan')} OCR Page`;
+    }
+
+    if (!stillSameBook) {
+      showToast(`OCR for previous book discarded (book changed).`);
+      return;
+    }
+    if (text) {
+      pdfCtrl.setOcrPageText(targetPage, text);
+      await searchEngine.updatePageInIndex(targetBookId, targetPage, text);
+      showToast(`OCR extracted ${text.length} chars on Page ${targetPage} — searchable & TTS ready!`);
+    } else {
+      showToast(`OCR completed on Page ${targetPage}, no text detected.`);
     }
   } catch (err) {
-    $('ocrPageFloatBtn').disabled = false;
-    $('ocrPageFloatBtn').innerHTML = `${iconHtml('scan')} OCR Page`;
+    btn.disabled = false;
+    btn.innerHTML = `${iconHtml('scan')} OCR Page`;
     showToast(`OCR failed: ${err.message}`);
   }
 }
@@ -3084,11 +3853,25 @@ function closeStudioDrawer() {
 }
 
 async function openAiKeySettingsModal() {
-  const curKey = await db.getSetting('geminiApiKey', '');
-  openModal('Optional Gemini AI API Key', `
+  const [curKey, curModel] = await Promise.all([
+    db.getSetting('geminiApiKey', ''),
+    db.getSetting('geminiModel', DEFAULT_GEMINI_MODEL)
+  ]);
+  const modelOpts = SUPPORTED_GEMINI_MODELS.map((m) =>
+    `<option value="${escapeHtml(m.id)}" ${curModel === m.id ? 'selected' : ''}>${escapeHtml(m.label)}</option>`
+  ).join('');
+
+  openModal('AI Settings · Optional Gemini API', `
     <p style="font-size:0.84rem;color:var(--text-secondary);margin-top:0;line-height:1.5;">
-      পড়াশোনা includes a built-in 100% offline extractive summarizer. To unlock full generative AI summaries, bilingual translations, grammar checks, and document chat, enter your personal Gemini API key below (saved strictly on your device in IndexedDB).
+      পড়াশোনা includes a built-in 100% offline extractive summarizer. To enable online generative AI summaries, translations, and document chat, add your personal Gemini API key (stored only in your browser's IndexedDB and sent via the <code>x-goog-api-key</code> header).
     </p>
+    <div style="padding:9px 11px;border-radius:8px;background:rgba(217,155,38,0.12);border:1px solid rgba(217,155,38,0.35);font-size:0.78rem;color:var(--text-primary);margin-bottom:12px;line-height:1.45;">
+      <strong>Privacy notice:</strong> When an API key is set and you run an AI action while online, the selected page or entire selected document's extracted text and your prompt are transmitted to Google's Gemini API. Whole-document summaries require a separate confirmation. Clear the key anytime to stay 100% offline.
+    </div>
+    <div class="field-group">
+      <label class="field-label">Gemini Model</label>
+      <select id="geminiModelSelect" class="select-input">${modelOpts}</select>
+    </div>
     <div class="field-group">
       <label class="field-label">Gemini API Key (Optional)</label>
       <input id="geminiKeyInput" type="password" class="text-input" value="${escapeHtml(curKey)}" placeholder="AIza…">
@@ -3096,7 +3879,14 @@ async function openAiKeySettingsModal() {
   `, [
     { label: 'Clear Key', cls: 'btn-danger', onClick: async (c) => { await db.setSetting('geminiApiKey', ''); c(); showToast('API key removed (Offline AI mode active).'); } },
     { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
-    { label: 'Save Key', cls: 'btn-primary', onClick: async (c) => { await db.setSetting('geminiApiKey', $('geminiKeyInput').value.trim()); c(); showToast('Gemini API key saved locally.'); } }
+    {
+      label: 'Save Settings', cls: 'btn-primary', onClick: async (c) => {
+        await db.setSetting('geminiApiKey', $('geminiKeyInput').value.trim());
+        await db.setSetting('geminiModel', $('geminiModelSelect').value);
+        c();
+        showToast('AI settings saved locally.');
+      }
+    }
   ]);
 }
 
@@ -3128,6 +3918,11 @@ async function renderDrawerTab(tab) {
         <input id="dimmerSlider" type="range" min="0" max="0.72" step="0.04" value="${state.prefs.dimmer}">
       </div>
 
+      <div class="field-group">
+        <label class="field-label"><span>Blue-Light Amber Eye-Care</span><span id="amberValLabel">${Math.round((state.prefs.amberFilter || 0) * 100)}%</span></label>
+        <input id="amberSlider" type="range" min="0" max="0.45" step="0.03" value="${state.prefs.amberFilter || 0}">
+      </div>
+
       ${state.activeBook?.format !== 'pdf' || state.reflowPdfMode ? `
         <div class="field-group">
           <label class="field-label"><span>Reflow Font Size</span><span>${state.prefs.fontSize}px</span></label>
@@ -3155,7 +3950,12 @@ async function renderDrawerTab(tab) {
         <div><div class="setting-title">Cache Search Index to Disk</div><div class="setting-desc">Off by default to keep local storage minimal.</div></div>
         <label class="toggle"><input id="togPersistIdx" type="checkbox" ${state.prefs.persistSearchIndex ? 'checked' : ''}><span class="toggle-slider"></span></label>
       </div>
-      <div style="margin-top:12px;">
+      <div class="setting-row">
+        <div><div class="setting-title">Focus Reading Ruler</div><div class="setting-desc">Draggable horizontal line guide for concentration.</div></div>
+        <label class="toggle"><input id="togRuler" type="checkbox" ${state.prefs.readingRulerEnabled ? 'checked' : ''}><span class="toggle-slider"></span></label>
+      </div>
+      <div style="margin-top:12px;display:flex;flex-direction:column;gap:8px;">
+        <button id="drawerShowTapZonesBtn" class="btn btn-ghost btn-sm" style="width:100%;" type="button">Preview Tap Zones (Prev / Menu / Next)</button>
         <button id="drawerCustToolsBtn" class="btn btn-ghost btn-sm" style="width:100%;" type="button">${iconHtml('wrench')} Customize Quick Toolbar</button>
       </div>
     `;
@@ -3163,6 +3963,9 @@ async function renderDrawerTab(tab) {
     body.querySelectorAll('[data-rtheme]').forEach((b) => b.addEventListener('click', () => { state.prefs.readerTheme = b.dataset.rtheme; savePrefs(); renderDrawerTab('settings'); }));
     $('drawerLayoutSel').addEventListener('change', (e) => { state.prefs.layoutMode = e.target.value; savePrefs(); renderActiveDocument(); });
     $('dimmerSlider').addEventListener('input', (e) => { state.prefs.dimmer = Number(e.target.value); $('dimmerValLabel').textContent = `${Math.round((1 - state.prefs.dimmer) * 100)}%`; savePrefs(); });
+    $('amberSlider').addEventListener('input', (e) => { state.prefs.amberFilter = Number(e.target.value); $('amberValLabel').textContent = `${Math.round(state.prefs.amberFilter * 100)}%`; savePrefs(); });
+    $('togRuler').addEventListener('change', (e) => { state.prefs.readingRulerEnabled = e.target.checked; savePrefs(); });
+    $('drawerShowTapZonesBtn').addEventListener('click', () => { closeStudioDrawer(); showTapZoneGuidePreview(); });
     $('fontSizeSlider')?.addEventListener('input', (e) => { state.prefs.fontSize = Number(e.target.value); savePrefs(); });
     $('togTapZones').addEventListener('change', (e) => { state.prefs.tapZonesEnabled = e.target.checked; savePrefs(); });
     $('togInvertPdf').addEventListener('change', (e) => { state.prefs.invertPdf = e.target.checked; savePrefs(); renderActiveDocument(); });
@@ -3237,7 +4040,7 @@ async function renderDrawerTab(tab) {
       const wrapped = (idx + matches.length) % matches.length;
       searchEngine.activeMatchIndex = wrapped;
       const m = matches[wrapped];
-      await goToPage(m.page);
+      await goToPage(m.page, { recordHistory: true });
       const frame = $('readerStage').querySelector(`.page-frame[data-page="${m.page}"]`);
       if (frame) searchEngine.highlightMatchesOnPdfPage(frame, state.activeSearchQuery, state.activeSearchOpts, m.pageOccurrence);
       $('docSearchResults')?.querySelectorAll('.search-hit-card').forEach((c) => c.classList.toggle('active', Number(c.dataset.matchIdx) === wrapped));
@@ -3296,7 +4099,7 @@ async function renderDrawerTab(tab) {
         <div style="display:flex;justify-content:space-between;gap:8px;"><span>${escapeHtml(it.title)}</span><span style="color:var(--accent-gold);font-size:0.76rem;">p.${it.page || '?'}</span></div>
       </button>
     `).join('');
-    body.querySelectorAll('[data-toc-page]').forEach((b) => b.addEventListener('click', () => { goToPage(Number(b.dataset.tocPage)); closeStudioDrawer(); }));
+    body.querySelectorAll('[data-toc-page]').forEach((b) => b.addEventListener('click', () => { goToPage(Number(b.dataset.tocPage), { recordHistory: true }); closeStudioDrawer(); }));
     return;
   }
 
@@ -3306,10 +4109,10 @@ async function renderDrawerTab(tab) {
     body.innerHTML = sorted.map((bm) => `
       <div class="search-hit-card" style="display:flex;justify-content:space-between;align-items:center;" data-bm-page="${bm.page}">
         <div><div style="font-weight:600;">Page ${bm.page}</div><div style="font-size:0.74rem;color:var(--text-muted);">${new Date(bm.createdAt).toLocaleDateString()}</div></div>
-        <button class="icon-btn" data-del-bm="${bm.id}" type="button">${iconHtml('trash')}</button>
+        <button class="icon-btn" data-del-bm="${escapeHtml(String(bm.id))}" type="button">${iconHtml('trash')}</button>
       </div>
     `).join('');
-    body.querySelectorAll('[data-bm-page]').forEach((card) => card.addEventListener('click', (e) => { if (!e.target.closest('[data-del-bm]')) { goToPage(Number(card.dataset.bmPage)); closeStudioDrawer(); } }));
+    body.querySelectorAll('[data-bm-page]').forEach((card) => card.addEventListener('click', (e) => { if (!e.target.closest('[data-del-bm]')) { goToPage(Number(card.dataset.bmPage), { recordHistory: true }); closeStudioDrawer(); } }));
     body.querySelectorAll('[data-del-bm]').forEach((btn) => btn.addEventListener('click', async () => {
       await db.delete('bookmarks', btn.dataset.delBm);
       state.activeBookmarks = state.activeBookmarks.filter((x) => x.id !== btn.dataset.delBm);
@@ -3322,25 +4125,60 @@ async function renderDrawerTab(tab) {
   if (tab === 'quotes') {
     if (!state.activeAnnotations.length) { body.innerHTML = `<div class="empty-state">Select any passage on the page to highlight or attach sticky notes.</div>`; return; }
     const sorted = [...state.activeAnnotations].sort((a, b) => a.page - b.page);
+    const byId = new Map(sorted.map((a) => [a.id, a]));
     body.innerHTML = sorted.map((a) => `
-      <div class="editorial-card quote-card-item" data-color="${a.color}" style="margin-bottom:10px;padding:12px;">
+      <div class="editorial-card quote-card-item" data-color="${escapeHtml(String(a.color || 'gold'))}" style="margin-bottom:10px;padding:12px;">
         <div class="quote-text" style="font-size:0.88rem;">“${escapeHtml(a.text)}”</div>
         ${a.note ? `<div class="quote-note">${escapeHtml(a.note)}</div>` : ''}
         <div class="quote-meta-row">
-          <span>Page ${a.page} · ${a.type}${(a.replies?.length) ? ` · ${a.replies.length} reply` : ''}</span>
-          <button class="btn btn-ghost btn-sm" data-jump-ann="${a.page}" type="button">Go to Page</button>
+          <span>Page ${a.page} · ${escapeHtml(String(a.type || 'highlight'))}${(a.replies?.length) ? ` · ${a.replies.length} reply` : ''}</span>
+        </div>
+        <div class="card-actions" style="padding-top:6px;">
+          <button class="btn btn-ghost btn-sm" data-jump-ann="${a.page}" type="button">Go</button>
+          <button class="btn btn-ghost btn-sm" data-copy-ann="${escapeHtml(String(a.id))}" type="button">Copy</button>
+          <button class="btn btn-gold btn-sm" data-share-ann="${escapeHtml(String(a.id))}" type="button">Share</button>
+          <button class="btn btn-danger btn-sm" data-del-ann="${escapeHtml(String(a.id))}" type="button">Remove</button>
         </div>
       </div>
     `).join('');
-    body.querySelectorAll('[data-jump-ann]').forEach((b) => b.addEventListener('click', () => { goToPage(Number(b.dataset.jumpAnn)); closeStudioDrawer(); }));
+    body.querySelectorAll('[data-jump-ann]').forEach((b) => b.addEventListener('click', () => { goToPage(Number(b.dataset.jumpAnn), { recordHistory: true }); closeStudioDrawer(); }));
+    body.querySelectorAll('[data-copy-ann]').forEach((b) => b.addEventListener('click', () => {
+      const a = byId.get(b.dataset.copyAnn);
+      if (a) copyQuoteText(a.text, state.activeBook?.title, a.page, a.note);
+    }));
+    body.querySelectorAll('[data-share-ann]').forEach((b) => b.addEventListener('click', () => {
+      const a = byId.get(b.dataset.shareAnn);
+      if (a) shareQuoteText(a.text, state.activeBook?.title, a.page, a.note, state.activeBook?.author);
+    }));
+    body.querySelectorAll('[data-del-ann]').forEach((b) => b.addEventListener('click', async () => {
+      const a = byId.get(b.dataset.delAnn);
+      if (!a) return;
+      await db.delete('annotations', a.id);
+      state.activeAnnotations = state.activeAnnotations.filter((x) => x.id !== a.id);
+      const pageEl = $('readerStage').querySelector(`[data-page="${a.page}"]`);
+      if (pageEl) renderAnnotationsOnPage(pageEl, state.activeAnnotations, openAnnotationDetailModal);
+      updateReaderHeaderCounters();
+      renderDrawerTab('quotes');
+      showToast('Highlight removed.');
+    }));
     return;
   }
 
   if (tab === 'ai') {
     const history = await getAiChatHistory(state.activeBook.id);
     body.innerHTML = `
+      <div class="editorial-card" style="margin-bottom:10px;padding:10px;">
+        <div style="font-size:0.72rem;color:var(--accent-gold);font-weight:700;letter-spacing:.06em;text-transform:uppercase;">Selected file · Entire document</div>
+        <div style="font-weight:700;font-size:0.9rem;margin:3px 0 7px;">${escapeHtml(state.activeBook.title || 'Selected document')}</div>
+        <p style="font-size:0.76rem;color:var(--text-secondary);line-height:1.45;margin:0 0 8px;">Generate a complete study summary across all readable pages, not just the page currently open. Supports Bengali and English text.</p>
+        <div style="display:flex;gap:6px;">
+          <button id="aiFullDocumentSummaryBtn" class="btn btn-gold btn-sm" type="button" style="flex:1;">✦ Summarize Entire Selected File</button>
+          <button id="aiFullSummaryCancelBtn" class="btn btn-danger btn-sm hidden" type="button">Cancel</button>
+        </div>
+        <div id="aiFullSummaryProgress" role="status" aria-live="polite" style="font-size:0.75rem;color:var(--text-secondary);margin-top:7px;"></div>
+      </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap;margin-bottom:10px;">
-        <button class="btn btn-gold btn-sm" data-ai-task="summarize" type="button">Summarize</button>
+        <button class="btn btn-gold btn-sm" data-ai-task="summarize" type="button">Summarize This Page</button>
         <button class="btn btn-ghost btn-sm" data-ai-task="translate" type="button">Translate</button>
         <button class="btn btn-ghost btn-sm" data-ai-task="define" type="button">Key Terms</button>
         <button class="btn btn-ghost btn-sm" data-ai-task="grammar" type="button">Grammar</button>
@@ -3348,7 +4186,7 @@ async function renderDrawerTab(tab) {
         <button id="aiKeyDrawerBtn" class="btn btn-ghost btn-sm" type="button">⚙ Key</button>
       </div>
       <div id="aiChatLog" class="ai-chat-log">
-        ${history.length ? history.map((m) => `<div class="ai-bubble ${m.role}">${escapeHtml(m.text)}</div>`).join('') : `<div class="ai-bubble assistant">Ask anything about Page ${state.currentPage}, or tap Summarize / Podcast above. Works offline with local extraction, or connect a Gemini API key via ⚙ Key.</div>`}
+        ${history.length ? history.map((m) => `<div class="ai-bubble ${m.role === 'user' ? 'user' : 'assistant'}">${escapeHtml(m.text)}</div>`).join('') : `<div class="ai-bubble assistant">Ask anything about Page ${state.currentPage}, or tap Summarize / Podcast above. Works offline with local extraction, or connect a Gemini API key via ⚙ Key.</div>`}
       </div>
       <div style="display:flex;gap:6px;">
         <input id="aiPromptInput" class="text-input" placeholder="Ask about this page…">
@@ -3357,18 +4195,31 @@ async function renderDrawerTab(tab) {
     `;
 
     const runAction = async (task, promptText = '') => {
+      const targetBook = state.activeBook ? { id: state.activeBook.id, title: state.activeBook.title, ephemeral: Boolean(state.activeBook.ephemeral) } : null;
+      const reqToken = state.openRequestToken;
+      if (!targetBook) return;
+      const pageAtStart = state.currentPage;
       const log = $('aiChatLog');
-      const label = promptText || `${task.toUpperCase()} · Page ${state.currentPage}`;
-      await appendAiChatMessage(state.activeBook.id, 'user', label);
-      log.insertAdjacentHTML('beforeend', `<div class="ai-bubble user">${escapeHtml(label)}</div><div class="ai-bubble assistant" id="aiPendingBubble">Thinking…</div>`);
-      log.scrollTop = log.scrollHeight;
+      const label = promptText || `${task.toUpperCase()} · Page ${pageAtStart}`;
+      if (!targetBook.ephemeral) await appendAiChatMessage(targetBook.id, 'user', label);
+      if (log) {
+        log.insertAdjacentHTML('beforeend', `<div class="ai-bubble user">${escapeHtml(label)}</div><div class="ai-bubble assistant" id="aiPendingBubble">Thinking…</div>`);
+        log.scrollTop = log.scrollHeight;
+      }
 
-      const pageText = await getActivePagePlainText(state.currentPage);
-      const res = await runAiTask({ task, pageText, userPrompt: promptText, bookTitle: state.activeBook.title, pageNum: state.currentPage });
+      const pageText = await getActivePagePlainText(pageAtStart);
+      if (state.openRequestToken !== reqToken || state.activeBook?.id !== targetBook.id) {
+        $('aiPendingBubble')?.remove();
+        return;
+      }
+      const res = await runAiTask({ task, pageText, userPrompt: promptText, bookTitle: targetBook.title, pageNum: pageAtStart });
       $('aiPendingBubble')?.remove();
-      await appendAiChatMessage(state.activeBook.id, 'assistant', res.text, res.mode);
-      log.insertAdjacentHTML('beforeend', `<div class="ai-bubble assistant">${escapeHtml(res.text)}</div>`);
-      log.scrollTop = log.scrollHeight;
+      if (state.openRequestToken !== reqToken || state.activeBook?.id !== targetBook.id) return;
+      if (!targetBook.ephemeral) await appendAiChatMessage(targetBook.id, 'assistant', res.text, res.mode);
+      if (log) {
+        log.insertAdjacentHTML('beforeend', `<div class="ai-bubble assistant">${escapeHtml(res.text)}</div>`);
+        log.scrollTop = log.scrollHeight;
+      }
 
       if (task === 'podcast') {
         ttsEngine.loadPageText(res.text, 0);
@@ -3377,6 +4228,86 @@ async function renderDrawerTab(tab) {
       }
     };
 
+    const runFullDocumentSummary = async () => {
+      const bookSnapshot = state.activeBook ? { id: state.activeBook.id, title: state.activeBook.title, totalPages: Number(state.activeBook.totalPages) || 1, format: state.activeBook.format, ephemeral: Boolean(state.activeBook.ephemeral) } : null;
+      const requestToken = state.openRequestToken;
+      if (!bookSnapshot) return;
+      const btn = $('aiFullDocumentSummaryBtn');
+      const cancelBtn = $('aiFullSummaryCancelBtn');
+      const progress = $('aiFullSummaryProgress');
+      if (!btn || btn.disabled) return;
+      if (state.aiSummaryAbortCtrl) { try { state.aiSummaryAbortCtrl.abort(); } catch {} }
+      const abortCtrl = new AbortController();
+      state.aiSummaryAbortCtrl = abortCtrl;
+      const isStale = () => abortCtrl.signal.aborted || state.activeBook?.id !== bookSnapshot.id || state.openRequestToken !== requestToken;
+
+      btn.disabled = true;
+      if (cancelBtn) {
+        cancelBtn.classList.remove('hidden');
+        cancelBtn.onclick = () => abortCtrl.abort();
+      }
+      progress.textContent = 'Extracting text from the selected file…';
+      try {
+        const pages = [];
+        let chars = 0;
+        for (let page = 1; page <= bookSnapshot.totalPages; page++) {
+          if (isStale()) throw Object.assign(new Error('Summary cancelled or selected file changed.'), { name: 'AbortError' });
+          const text = await getActivePagePlainText(page);
+          if (text && text.trim()) {
+            chars += text.length;
+            if (chars > 800000) throw new Error('This file exceeds the safe 800,000-character summary limit. Split it into smaller files.');
+            pages.push({ page, text });
+          }
+          progress.textContent = `Extracting pages: ${page}/${bookSnapshot.totalPages} · ${chars.toLocaleString()} characters`;
+        }
+        if (isStale()) throw Object.assign(new Error('Summary cancelled or selected file changed.'), { name: 'AbortError' });
+        if (!pages.length) throw new Error('No readable text found. For scanned PDFs, run OCR on the pages first.');
+        const res = await runAiDocumentSummary({
+          pages,
+          bookTitle: bookSnapshot.title,
+          shouldAbort: isStale,
+          signal: abortCtrl.signal,
+          onProgress: (p) => { if (progress && !isStale()) progress.textContent = p.message || 'Summarizing…'; }
+        });
+        if (isStale()) throw Object.assign(new Error('Summary cancelled or selected file changed.'), { name: 'AbortError' });
+        const log = $('aiChatLog');
+        if (!bookSnapshot.ephemeral) await appendAiChatMessage(bookSnapshot.id, 'assistant', res.text, res.mode);
+        if (log) {
+          const bubble = document.createElement('div');
+          bubble.className = 'ai-bubble assistant';
+          bubble.textContent = `WHOLE DOCUMENT SUMMARY · ${res.pagesProcessed} pages · ${res.mode}\n\n${res.text}`;
+          log.appendChild(bubble);
+          log.scrollTop = log.scrollHeight;
+        }
+        progress.textContent = `Completed · ${res.pagesProcessed} readable pages · ${res.chunks} section(s) · ${res.mode}`;
+      } catch (err) {
+        if (err?.name === 'AbortError') {
+          if (progress) progress.textContent = 'Summary cancelled.';
+        } else {
+          if (progress) progress.textContent = `Summary not completed: ${err.message}`;
+          showToast(`Document summary failed: ${err.message}`);
+        }
+      } finally {
+        if (state.aiSummaryAbortCtrl === abortCtrl) state.aiSummaryAbortCtrl = null;
+        if ($('aiFullDocumentSummaryBtn')) $('aiFullDocumentSummaryBtn').disabled = false;
+        if ($('aiFullSummaryCancelBtn')) $('aiFullSummaryCancelBtn').classList.add('hidden');
+      }
+    };
+
+    $('aiFullDocumentSummaryBtn').addEventListener('click', async () => {
+      const apiKey = await db.getSetting('geminiApiKey', '');
+      if (apiKey && navigator.onLine) {
+        openModal('AI Summary · Privacy Confirmation', `
+          <p style="font-size:0.86rem;line-height:1.55;">You are about to summarize <strong>${escapeHtml(state.activeBook?.title || 'the selected file')}</strong> across its readable pages.</p>
+          <div style="padding:10px;border:1px solid var(--border-subtle);border-radius:9px;font-size:0.8rem;line-height:1.5;"><strong>Online AI privacy notice:</strong> The extracted text of this entire file will be sent to Google Gemini using your saved API key. Do not continue with confidential or sensitive documents unless you are comfortable sharing their text with Google. You can cancel and clear your AI key to use the offline extractive summary instead.</div>
+        `, [
+          { label: 'Cancel', cls: 'btn-ghost', onClick: (c) => c() },
+          { label: 'Send Text & Summarize', cls: 'btn-gold', onClick: (c) => { c(); runFullDocumentSummary(); } }
+        ]);
+      } else {
+        runFullDocumentSummary();
+      }
+    });
     body.querySelectorAll('[data-ai-task]').forEach((b) => b.addEventListener('click', () => runAction(b.dataset.aiTask)));
     $('aiKeyDrawerBtn').addEventListener('click', openAiKeySettingsModal);
     $('aiSendBtn').addEventListener('click', () => {
@@ -3411,6 +4342,30 @@ async function renderDrawerTab(tab) {
     };
     $('convToTxtBtn').addEventListener('click', () => exportConverted('txt'));
     $('convToHtmlBtn').addEventListener('click', () => exportConverted('html'));
+
+    if (state.activeBook.format === 'pdf' && state.activeFile?.binary && proV4Suite) {
+      const proBox = document.createElement('div');
+      proBox.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px;';
+      const actions = [
+        ['🔐 AES-256 Encrypt', () => proV4Suite.openEncryptPdfModal()],
+        ['💧 Watermark / Bates', () => proV4Suite.openWatermarkModal()],
+        ['✂️ Split / Crop', () => proV4Suite.openSplitPdfModal()],
+        ['🏷️ Info Metadata', () => void proV4Suite.openMetadataScrubberModal()],
+        ['🪟 Split-View Compare', () => void proV4Suite.openSplitViewCompareModal()]
+      ];
+      for (const [label, fn] of actions) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'btn btn-ghost btn-sm';
+        b.textContent = label;
+        b.addEventListener('click', fn);
+        proBox.appendChild(b);
+      }
+      const formTarget = $('pdfFormFieldsArea');
+      if (formTarget && formTarget.parentNode) {
+        formTarget.parentNode.insertBefore(proBox, formTarget);
+      }
+    }
 
     if (state.activeBook.format !== 'pdf' || !state.activeFile?.binary) {
       $('pdfFormFieldsArea').innerHTML = `<div class="empty-state">Form filling is available for interactive PDF forms.</div>`;
@@ -3520,7 +4475,7 @@ async function renderQuotesDirectory() {
   container.innerHTML = filtered.map((a) => {
     const book = bookMap.get(a.documentId);
     return `
-      <div class="editorial-card quote-card-item" data-color="${a.color}">
+      <div class="editorial-card quote-card-item" data-color="${escapeHtml(String(a.color || 'gold'))}">
         <div class="quote-text">“${escapeHtml(a.text)}”</div>
         ${a.note ? `<div class="quote-note">${escapeHtml(a.note)}</div>` : ''}
         ${(a.replies || []).map((r) => `<div class="quote-note" style="margin-top:2px;">↳ ${escapeHtml(r.text)}</div>`).join('')}
@@ -3529,11 +4484,11 @@ async function renderQuotesDirectory() {
           <span>${new Date(a.createdAt).toLocaleDateString()}</span>
         </div>
         <div class="card-actions">
-          <button class="btn btn-ghost btn-sm" data-q-open="${a.documentId}" data-q-page="${a.page}" type="button">Open</button>
-          <button class="btn btn-ghost btn-sm" data-q-copy="${a.id}" type="button">Copy</button>
-          <button class="btn btn-ghost btn-sm" data-q-share="${a.id}" type="button">Share</button>
-          <button class="btn btn-gold btn-sm" data-q-card="${a.id}" type="button">Quote Card</button>
-          <button class="btn btn-danger btn-sm" data-q-del="${a.id}" type="button">Delete</button>
+          <button class="btn btn-ghost btn-sm" data-q-open="${escapeHtml(String(a.documentId))}" data-q-page="${a.page}" type="button">Open</button>
+          <button class="btn btn-ghost btn-sm" data-q-copy="${escapeHtml(String(a.id))}" type="button">Copy</button>
+          <button class="btn btn-ghost btn-sm" data-q-share="${escapeHtml(String(a.id))}" type="button">Share</button>
+          <button class="btn btn-gold btn-sm" data-q-card="${escapeHtml(String(a.id))}" type="button">Quote Card</button>
+          <button class="btn btn-danger btn-sm" data-q-del="${escapeHtml(String(a.id))}" type="button">Delete</button>
         </div>
       </div>
     `;
@@ -3541,8 +4496,8 @@ async function renderQuotesDirectory() {
 
   const byId = new Map(filtered.map((a) => [a.id, a]));
   container.querySelectorAll('[data-q-open]').forEach((b) => b.addEventListener('click', () => openBookInReader(b.dataset.qOpen, Number(b.dataset.qPage))));
-  container.querySelectorAll('[data-q-copy]').forEach((b) => b.addEventListener('click', () => { const a = byId.get(b.dataset.qCopy); if (a) copyQuoteText(a.text, bookMap.get(a.documentId)?.title, a.page); }));
-  container.querySelectorAll('[data-q-share]').forEach((b) => b.addEventListener('click', () => { const a = byId.get(b.dataset.qShare); if (a) shareQuoteText(a.text, bookMap.get(a.documentId)?.title, a.page); }));
+  container.querySelectorAll('[data-q-copy]').forEach((b) => b.addEventListener('click', () => { const a = byId.get(b.dataset.qCopy); if (a) copyQuoteText(a.text, bookMap.get(a.documentId)?.title, a.page, a.note); }));
+  container.querySelectorAll('[data-q-share]').forEach((b) => b.addEventListener('click', () => { const a = byId.get(b.dataset.qShare); const bk = a ? bookMap.get(a.documentId) : null; if (a) shareQuoteText(a.text, bk?.title, a.page, a.note, bk?.author); }));
   container.querySelectorAll('[data-q-card]').forEach((b) => b.addEventListener('click', () => { const a = byId.get(b.dataset.qCard); const bk = a ? bookMap.get(a.documentId) : null; if (a) openQuoteCardModal({ text: a.text, note: a.note, bookTitle: bk?.title || '', author: bk?.author || '', page: a.page, color: a.color }); }));
   container.querySelectorAll('[data-q-del]').forEach((b) => b.addEventListener('click', async () => { await db.delete('annotations', b.dataset.qDel); await refreshAllViews(); showToast('Quote removed.'); }));
 }
@@ -3622,7 +4577,7 @@ async function renderVocabDirectory() {
           <div style="font-family:var(--font-serif);font-size:1.18rem;font-weight:700;color:var(--accent-gold);">${escapeHtml(v.word)}</div>
           <div style="font-size:0.75rem;color:var(--text-muted);">${escapeHtml(v.phonetic || '')} · ${v.lang === 'bn' ? 'বাংলা' : 'EN'} · Box ${v.box || 1}/5</div>
         </div>
-        <button class="icon-btn" data-del-vocab="${v.id}" type="button">${iconHtml('trash')}</button>
+        <button class="icon-btn" data-del-vocab="${escapeHtml(String(v.id))}" type="button">${iconHtml('trash')}</button>
       </div>
       ${v.bnMeaning ? `<div style="font-size:0.92rem;"><strong>বাংলা:</strong> ${escapeHtml(v.bnMeaning)}</div>` : ''}
       ${v.meaning ? `<div style="font-size:0.86rem;color:var(--text-secondary);">${escapeHtml(v.meaning)}</div>` : ''}

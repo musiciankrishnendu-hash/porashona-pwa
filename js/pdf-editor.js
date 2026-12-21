@@ -1,19 +1,20 @@
 /**
- * Interactive PDF Editor Overlay & Flattened Export Engine v3.0 for পড়াশোনা
- * Supports: Add Text, Insert Image, Handwritten eSign Signature (reusable),
- * Freehand Ink, Stamps, Permanent Redaction, Audio/Voice Note pins, Undo/Redo,
- * and flattened PDF export via pdf-lib (including document metadata properties).
+ * Interactive PDF Editor Overlay & Flattened Export Engine v3.2.1 for পড়াশোনা
+ * - Safe DOM API construction (no raw dataUrl HTML interpolation — Finding #2)
+ * - Honest "Cover / Obscure" box tool (never falsely claims confidential redaction — Finding #1)
+ * - Respects PDF intrinsic /Rotate metadata on export (Finding #9)
+ * - Normalizes non-PNG/JPEG images and surfaces embedding errors cleanly (Finding #11)
  */
 import { loadPdfLib } from './vendor-loader.js';
-import { COLOR_PALETTE } from './annotation-engine.js';
-import { db, uid } from './db.js';
-import { escapeHtml } from './pdf-engine.js';
+import { COLOR_PALETTE, unrotateRect } from './annotation-engine.js';
+import { normalizeImageToDataUrl } from './pdf-studio-tools.js';
+import { db, uid, isSafeImageDataUrl, isSafeAudioDataUrl } from './db.js';
 
 export class PdfEditManager {
   constructor() {
     this.undoStack = [];
     this.redoStack = [];
-    this.activeTool = null; // null | 'text' | 'image' | 'signature' | 'ink' | 'stamp' | 'redact' | 'audio'
+    this.activeTool = null; // null | 'text' | 'image' | 'signature' | 'ink' | 'stamp' | 'cover' | 'audio'
     this.inkColor = '#c85d42';
     this.inkWidth = 3;
     this.pendingStampText = 'APPROVED';
@@ -43,7 +44,6 @@ export class PdfEditManager {
     layer.classList.toggle('edit-active', isEditing);
     layer.classList.toggle('ink-mode', this.activeTool === 'ink');
 
-    // Ink drawing canvas (renders all saved ink strokes + captures new freehand strokes)
     const inkCanvas = document.createElement('canvas');
     inkCanvas.className = 'editor-ink-canvas';
     const rect = pageEl.getBoundingClientRect();
@@ -61,20 +61,15 @@ export class PdfEditManager {
       ictx.lineJoin = 'round';
       ictx.beginPath();
       ictx.moveTo(pts[0].x * cw, pts[0].y * ch);
-      for (let i = 1; i < pts.length; i++) {
-        ictx.lineTo(pts[i].x * cw, pts[i].y * ch);
-      }
+      for (let i = 1; i < pts.length; i++) ictx.lineTo(pts[i].x * cw, pts[i].y * ch);
       ictx.stroke();
     };
 
     for (const ed of pageEdits) {
-      if (ed.kind === 'ink' && Array.isArray(ed.points)) {
-        drawStroke(ed.points, ed.color, ed.strokeWidth);
-      }
+      if (ed.kind === 'ink' && Array.isArray(ed.points)) drawStroke(ed.points, ed.color, ed.strokeWidth);
     }
     layer.appendChild(inkCanvas);
 
-    // Freehand ink capture
     if (this.activeTool === 'ink') {
       let drawing = false;
       let pts = [];
@@ -110,12 +105,11 @@ export class PdfEditManager {
       });
     }
 
-    // Render positioned objects (text, image, signature, stamp, redaction, audio)
     for (const ed of pageEdits) {
       if (ed.kind === 'ink') continue;
       const item = document.createElement('div');
       item.className = 'editor-item';
-      item.dataset.editId = ed.id;
+      item.dataset.editId = String(ed.id);
       item.style.left = `${(ed.x || 0.1) * 100}%`;
       item.style.top = `${(ed.y || 0.1) * 100}%`;
 
@@ -129,21 +123,31 @@ export class PdfEditManager {
         item.style.color = ed.color || '#c83e37';
         item.style.borderColor = ed.color || '#c83e37';
         item.textContent = ed.text || 'APPROVED';
-      } else if (ed.kind === 'redaction') {
+      } else if (ed.kind === 'cover' || ed.kind === 'redaction') {
         item.classList.add('editor-item-redaction');
+        item.title = 'Visual cover box (not secure redaction)';
         item.style.width = `${(ed.width || 0.28) * 100}%`;
         item.style.height = `${(ed.height || 0.05) * 100}%`;
       } else if (ed.kind === 'image' || ed.kind === 'signature') {
         item.classList.add('editor-item-img');
         item.style.width = `${(ed.width || 0.28) * 100}%`;
         item.style.height = `${(ed.height || 0.12) * 100}%`;
-        item.innerHTML = `<img src="${ed.dataUrl}" alt="${escapeHtml(ed.kind)}">`;
+        if (isSafeImageDataUrl(ed.dataUrl)) {
+          const imgEl = document.createElement('img');
+          imgEl.src = ed.dataUrl;
+          imgEl.alt = ed.kind;
+          item.appendChild(imgEl);
+        }
       } else if (ed.kind === 'audio') {
         item.classList.add('editor-item-audio');
-        item.innerHTML = `<span>🎙</span><span>${escapeHtml(ed.label || 'Voice Note')}</span>`;
+        const iconSpan = document.createElement('span');
+        iconSpan.textContent = '🎙';
+        const labelSpan = document.createElement('span');
+        labelSpan.textContent = ed.label || 'Voice Note';
+        item.append(iconSpan, labelSpan);
         item.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (ed.dataUrl) {
+          if (isSafeAudioDataUrl(ed.dataUrl)) {
             const audio = new Audio(ed.dataUrl);
             audio.play().catch(() => {});
           }
@@ -161,7 +165,6 @@ export class PdfEditManager {
       });
       item.appendChild(delBtn);
 
-      // Drag to reposition item smoothly on mouse & touch
       let dragging = false;
       let startX = 0, startY = 0, origX = ed.x || 0.1, origY = ed.y || 0.1;
       item.addEventListener('pointerdown', (e) => {
@@ -194,7 +197,6 @@ export class PdfEditManager {
       layer.appendChild(item);
     }
 
-    // Tap-to-place handler for non-ink tools
     if (isEditing && this.activeTool !== 'ink') {
       layer.addEventListener('click', (e) => {
         if (e.target !== layer) return;
@@ -217,9 +219,14 @@ export function hexToRgbNorm(hex = '#141923') {
   return [((num >> 16) & 255) / 255, ((num >> 8) & 255) / 255, (num & 255) / 255];
 }
 
+function unrotatePoint(pt, intrinsicRot) {
+  const r = unrotateRect({ x: pt.x, y: pt.y, width: 0, height: 0 }, intrinsicRot);
+  return { x: r.x, y: r.y };
+}
+
 /**
- * Exports a PDF with geometric highlights, all editor items (text, images, signatures,
- * ink drawings, stamps, permanent solid black redactions), and updated PDF document properties!
+ * Exports a PDF with geometric highlights, editor items (text, images, signatures,
+ * ink drawings, stamps, visual cover boxes), and metadata — respecting intrinsic PDF /Rotate!
  */
 export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edits = [], metadata = null, filename = 'edited.pdf' }) {
   const PDFLib = await loadPdfLib();
@@ -235,15 +242,18 @@ export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edit
     if (metadata.keywords) pdfDoc.setKeywords(String(metadata.keywords).split(',').map((s) => s.trim()).filter(Boolean));
   }
 
-  // 1. Geometric highlights / underlines / strikethroughs
+  const warnings = [];
+
   for (const ann of annotations) {
     const pageIdx = Number(ann.page) - 1;
     if (pageIdx < 0 || pageIdx >= pages.length) continue;
     const page = pages[pageIdx];
     const { width: pw, height: ph } = page.getSize();
+    const intrinsicRot = (((page.getRotation()?.angle || 0) % 360) + 360) % 360;
     const style = COLOR_PALETTE[ann.color] || COLOR_PALETTE.gold;
     const color = rgb(style.rgb[0], style.rgb[1], style.rgb[2]);
-    for (const r of (ann.rectangles || [])) {
+    for (const canonRect of (ann.rectangles || [])) {
+      const r = unrotateRect(canonRect, intrinsicRot);
       const x = r.x * pw;
       const w = r.width * pw;
       const h = r.height * ph;
@@ -258,24 +268,27 @@ export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edit
     }
   }
 
-  // 2. Editor overlays (text, images, signatures, ink, stamps, permanent redactions)
   for (const ed of edits) {
     const pageIdx = Number(ed.page) - 1;
     if (pageIdx < 0 || pageIdx >= pages.length) continue;
     const page = pages[pageIdx];
     const { width: pw, height: ph } = page.getSize();
+    const intrinsicRot = (((page.getRotation()?.angle || 0) % 360) + 360) % 360;
 
-    if (ed.kind === 'redaction') {
-      const x = (ed.x || 0) * pw;
-      const w = (ed.width || 0.25) * pw;
-      const h = (ed.height || 0.05) * ph;
-      const y = ph * (1 - (ed.y || 0) - (ed.height || 0.05));
-      page.drawRectangle({ x, y, width: w, height: h, color: rgb(0, 0, 0), opacity: 1 });
+    if (ed.kind === 'cover' || ed.kind === 'redaction') {
+      const r = unrotateRect({ x: ed.x || 0, y: ed.y || 0, width: ed.width || 0.25, height: ed.height || 0.05 }, intrinsicRot);
+      page.drawRectangle({
+        x: r.x * pw,
+        y: ph * (1 - r.y - r.height),
+        width: r.width * pw,
+        height: r.height * ph,
+        color: rgb(0, 0, 0),
+        opacity: 1
+      });
     } else if (ed.kind === 'text' || ed.kind === 'stamp') {
-      // For non-ASCII (e.g. Bengali) text, rasterize cleanly onto an offscreen canvas PNG so Bengali never fails WinAnsi!
       const textStr = String(ed.text || '');
       const isAscii = /^[\x20-\x7E\n]*$/.test(textStr);
-      if (isAscii && ed.kind === 'text') {
+      if (isAscii && ed.kind === 'text' && intrinsicRot === 0) {
         const [r, g, b] = hexToRgbNorm(ed.color || '#141923');
         const fs = Math.max(9, Math.min(48, Number(ed.fontSize) || 14));
         page.drawText(textStr, {
@@ -286,7 +299,6 @@ export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edit
           color: rgb(r, g, b)
         });
       } else {
-        // Rasterize stamp or Bengali/Unicode text to transparent PNG for crisp PDF embedding
         const c = document.createElement('canvas');
         const fontSize = (Number(ed.fontSize) || 18) * 2;
         const ctx = c.getContext('2d');
@@ -304,32 +316,42 @@ export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edit
         ctx.fillText(textStr, 20, fontSize * 1.25);
         const pngBytes = await (await fetch(c.toDataURL('image/png'))).arrayBuffer();
         const pngImg = await pdfDoc.embedPng(pngBytes);
-        const drawW = Math.min(pw * 0.6, c.width * 0.45);
-        const drawH = drawW * (c.height / c.width);
+        const normW = Math.min(0.6, (c.width * 0.45) / pw);
+        const normH = (normW * pw * (c.height / c.width)) / ph;
+        const r = unrotateRect({ x: ed.x || 0.1, y: ed.y || 0.1, width: normW, height: normH }, intrinsicRot);
         page.drawImage(pngImg, {
-          x: (ed.x || 0.1) * pw,
-          y: ph * (1 - (ed.y || 0.1)) - drawH,
-          width: drawW,
-          height: drawH
+          x: r.x * pw,
+          y: ph * (1 - r.y - r.height),
+          width: r.width * pw,
+          height: r.height * ph
         });
       }
     } else if ((ed.kind === 'image' || ed.kind === 'signature') && ed.dataUrl) {
       try {
-        const imgBytes = await (await fetch(ed.dataUrl)).arrayBuffer();
-        const embedded = ed.dataUrl.startsWith('data:image/jpeg')
+        let safeUrl = ed.dataUrl;
+        if (!/^data:image\/(png|jpeg|jpg);base64,/i.test(safeUrl)) {
+          const norm = await normalizeImageToDataUrl(safeUrl, { maxDim: 1600, preferPng: true });
+          safeUrl = norm.dataUrl;
+        }
+        const imgBytes = await (await fetch(safeUrl)).arrayBuffer();
+        const embedded = /^data:image\/jpeg|data:image\/jpg/i.test(safeUrl)
           ? await pdfDoc.embedJpg(imgBytes)
           : await pdfDoc.embedPng(imgBytes);
-        const w = (ed.width || 0.28) * pw;
-        const h = (ed.height || 0.12) * ph;
-        const x = (ed.x || 0.1) * pw;
-        const y = ph * (1 - (ed.y || 0.1) - (ed.height || 0.12));
-        page.drawImage(embedded, { x, y, width: w, height: h });
-      } catch {}
+        const r = unrotateRect({ x: ed.x || 0.1, y: ed.y || 0.1, width: ed.width || 0.28, height: ed.height || 0.12 }, intrinsicRot);
+        page.drawImage(embedded, {
+          x: r.x * pw,
+          y: ph * (1 - r.y - r.height),
+          width: r.width * pw,
+          height: r.height * ph
+        });
+      } catch (imgErr) {
+        warnings.push(`Image on page ${ed.page} failed to embed (${imgErr.message})`);
+      }
     } else if (ed.kind === 'ink' && Array.isArray(ed.points) && ed.points.length >= 2) {
       const [r, g, b] = hexToRgbNorm(ed.color || '#c85d42');
       for (let i = 1; i < ed.points.length; i++) {
-        const p0 = ed.points[i - 1];
-        const p1 = ed.points[i];
+        const p0 = unrotatePoint(ed.points[i - 1], intrinsicRot);
+        const p1 = unrotatePoint(ed.points[i], intrinsicRot);
         page.drawLine({
           start: { x: p0.x * pw, y: ph * (1 - p0.y) },
           end: { x: p1.x * pw, y: ph * (1 - p1.y) },
@@ -348,10 +370,11 @@ export async function exportFullEditedPdf(rawPdfBuffer, { annotations = [], edit
   a.download = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
-  return bytes;
+  return { bytes, warnings };
 }
 
 export async function saveReusableSignature(dataUrl, label = 'My Signature') {
+  if (!isSafeImageDataUrl(dataUrl)) throw new Error('Invalid signature image data.');
   const rec = { id: uid('sig'), label, dataUrl, createdAt: Date.now() };
   await db.put('signatures', rec);
   return rec;

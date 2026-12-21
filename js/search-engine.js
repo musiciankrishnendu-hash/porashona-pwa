@@ -1,7 +1,8 @@
 /**
- * Indexed Full-Text Search Engine & Optional OCR (English + Bengali) v3.0
- * Keeps page text indexes in memory by default to save IndexedDB storage space;
- * supports cancellable indexing, full occurrence counts, Case-Sensitive & Whole-Word, and Tesseract OCR.
+ * Indexed Full-Text Search Engine & Optional OCR (English + Bengali) v3.2.1
+ * - Per-occurrence DOM Range + SVG highlight overlay so multiple matches in one span
+ *   AND multi-span phrases highlight accurately 1:1 with the reported occurrence count (Finding #10).
+ * - Keeps indexes in RAM by default to minimize local storage.
  */
 import { db } from './db.js';
 import { loadTesseract } from './vendor-loader.js';
@@ -13,16 +14,14 @@ function escapeRegex(s) {
 export class DocumentSearchEngine {
   constructor() {
     this.activeToken = 0;
-    this.indexCache = new Map(); // docId -> [{ page, text }] in RAM
-    this.persistToDisk = false;  // Low-storage default: keep index in RAM
+    this.indexCache = new Map();
+    this.persistToDisk = false;
     this.lastResults = [];
     this.activeMatchIndex = -1;
   }
 
   async ensureIndex(book, getPageTextFn, onProgress, isCancelled = () => false) {
-    if (this.indexCache.has(book.id)) {
-      return this.indexCache.get(book.id);
-    }
+    if (this.indexCache.has(book.id)) return this.indexCache.get(book.id);
 
     if (this.persistToDisk) {
       const stored = await db.get('searchIndex', book.id);
@@ -130,27 +129,100 @@ export class DocumentSearchEngine {
     };
   }
 
+  /**
+   * Accurate per-occurrence Range highlighting rendered onto `.search-svg-layer`.
+   * Handles multiple matches within one span AND phrases crossing multiple spans!
+   */
   highlightMatchesOnPdfPage(pageEl, query, options, activePageOccurrence = -1) {
     const textLayer = pageEl?.querySelector('.text-layer');
-    if (!textLayer) return;
-    const spans = textLayer.querySelectorAll('span');
-    spans.forEach((s) => s.classList.remove('search-match-span', 'search-match-active'));
+    const searchSvg = pageEl?.querySelector('.search-svg-layer');
+    if (!textLayer || !searchSvg) return;
+
+    searchSvg.innerHTML = '';
+    textLayer.querySelectorAll('span').forEach((s) => s.classList.remove('search-match-span', 'search-match-active'));
 
     const regex = this.buildRegex(query, options);
     if (!regex) return;
 
-    let hitCount = 0;
-    spans.forEach((span) => {
-      regex.lastIndex = 0;
-      if (regex.test(span.textContent || '')) {
-        span.classList.add('search-match-span');
-        if (hitCount === activePageOccurrence) {
-          span.classList.add('search-match-active');
-          span.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        }
-        hitCount++;
+    const pageRect = pageEl.getBoundingClientRect();
+    if (pageRect.width < 10 || pageRect.height < 10) return;
+
+    // Build flat text buffer + offset map across all text nodes in .text-layer
+    const nodes = [];
+    let fullText = '';
+    const spans = Array.from(textLayer.querySelectorAll('span'));
+    for (const span of spans) {
+      const tn = span.firstChild;
+      if (!tn || tn.nodeType !== Node.TEXT_NODE) continue;
+      const val = tn.nodeValue || '';
+      if (!val) continue;
+      if (fullText && !fullText.endsWith(' ') && !val.startsWith(' ')) {
+        fullText += ' ';
       }
-    });
+      const start = fullText.length;
+      fullText += val;
+      nodes.push({ node: tn, span, start, end: fullText.length });
+    }
+
+    if (!fullText) return;
+
+    const findPos = (offset, preferEnd = false) => {
+      for (const n of nodes) {
+        if (preferEnd ? (offset > n.start && offset <= n.end) : (offset >= n.start && offset < n.end)) {
+          return { node: n.node, span: n.span, offset: Math.max(0, Math.min(n.node.nodeValue.length, offset - n.start)) };
+        }
+      }
+      // If offset fell on synthetic space separator, snap to nearest neighbor node
+      for (const n of nodes) {
+        if (offset <= n.start) return { node: n.node, span: n.span, offset: 0 };
+      }
+      const last = nodes[nodes.length - 1];
+      return { node: last.node, span: last.span, offset: last.node.nodeValue.length };
+    };
+
+    const ns = 'http://www.w3.org/2000/svg';
+    regex.lastIndex = 0;
+    let m;
+    let occIdx = 0;
+    let activeSpanToScroll = null;
+
+    while ((m = regex.exec(fullText)) !== null) {
+      if (m[0].length === 0) { regex.lastIndex++; continue; }
+      const pStart = findPos(m.index, false);
+      const pEnd = findPos(m.index + m[0].length, true);
+      const isActive = occIdx === activePageOccurrence;
+
+      try {
+        const range = document.createRange();
+        range.setStart(pStart.node, pStart.offset);
+        range.setEnd(pEnd.node, pEnd.offset);
+        const rects = Array.from(range.getClientRects()).filter((r) => r.width > 1 && r.height > 1);
+        for (const r of rects) {
+          const x = Math.max(0, Math.min(1, (r.left - pageRect.left) / pageRect.width)) * 1000;
+          const y = Math.max(0, Math.min(1, (r.top - pageRect.top) / pageRect.height)) * 1000;
+          const w = Math.max(0, Math.min(1, r.width / pageRect.width)) * 1000;
+          const h = Math.max(0, Math.min(1, r.height / pageRect.height)) * 1000;
+          const el = document.createElementNS(ns, 'rect');
+          el.setAttribute('x', x.toFixed(2));
+          el.setAttribute('y', y.toFixed(2));
+          el.setAttribute('width', w.toFixed(2));
+          el.setAttribute('height', h.toFixed(2));
+          el.setAttribute('rx', '2');
+          el.setAttribute('fill', isActive ? 'rgba(200, 93, 66, 0.56)' : 'rgba(217, 155, 38, 0.44)');
+          if (isActive) {
+            el.setAttribute('stroke', '#c85d42');
+            el.setAttribute('stroke-width', '2.5');
+          }
+          searchSvg.appendChild(el);
+        }
+        if (isActive && !activeSpanToScroll) activeSpanToScroll = pStart.span;
+      } catch {}
+      occIdx++;
+    }
+
+    if (activeSpanToScroll) {
+      activeSpanToScroll.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
   }
 
   async runOcrOnCanvas(canvas, onStatus) {

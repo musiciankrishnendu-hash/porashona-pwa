@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#141923">
-  <meta name="description" content="পড়াশোনা v3.0 — Offline-first Bengali & English PDF Reader, Scanner, Editor & Bilingual Study Studio PWA">
+  <meta name="description" content="পড়াশোনা v4.0.5 — Unified Zero-Trust Offline-First Bilingual Pro PDF Reader, Vault, Scanner, Editor & Study PWA">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <meta name="apple-mobile-web-app-title" content="পড়াশোনা">
@@ -18,8 +18,14 @@
   <link rel="stylesheet" href="./css/components.css">
 </head>
 <body>
-  <!-- Software Dimmer Overlay -->
+  <div id="swUpdateBanner" class="hidden" role="status" style="position:fixed;bottom:14px;left:50%;transform:translateX(-50%);z-index:2900;background:#1e3a8a;color:#fff;padding:10px 16px;border-radius:12px;box-shadow:0 10px 28px rgba(0,0,0,0.35);display:flex;align-items:center;gap:12px;max-width:94vw;">
+    <span style="font-size:0.86rem;font-weight:600;">নতুন আপডেট প্রস্তুত · New v4 update ready</span>
+    <button id="applySwUpdateBtn" class="btn btn-gold btn-sm" type="button">Reload Safely</button>
+    <button id="dismissSwUpdateBtn" class="btn btn-ghost btn-sm" type="button" style="color:#fff;border-color:rgba(255,255,255,0.35);">Later</button>
+  </div>
+  <!-- Software Dimmer & Blue-Light Amber Eye-Care Overlays -->
   <div id="dimmerVeil" class="dimmer-veil" aria-hidden="true"></div>
+  <div id="amberVeil" class="amber-veil" aria-hidden="true"></div>
 
   <!-- Main Application Shell -->
   <div id="appShell" class="app-shell">
@@ -31,7 +37,7 @@
         </div>
         <div>
           <div class="brand-title">পড়াশোনা</div>
-          <div class="brand-sub">Studio v3.0</div>
+          <div class="brand-sub">Studio v4.0.5</div>
         </div>
       </div>
 
@@ -205,6 +211,22 @@
             </div>
 
             <div class="editorial-card">
+              <div class="eyebrow">Zero-Trust Pro Security &amp; PDF Toolkit (v4.0.5)</div>
+              <h3 style="margin:0;font-family:var(--font-serif);">AES-256 Vault · Encrypt · Watermark · Split · Compare</h3>
+              <p style="margin:0;font-size:0.85rem;color:var(--text-secondary);line-height:1.5;">
+                PBKDF2 (600k) + AES-256-GCM লোকাল ডকুমেন্ট ভল্ট, পাসওয়ার্ড এনক্রিপ্টেড PDF এক্সপোর্ট, ওয়াটারমার্ক/Bates নম্বর, স্প্লিট/ক্রপ, PDF Info মেটাডেটা এডিটর এবং Split-View তুলনা ও মাপজোখ (mm/cm/in)।
+              </p>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button id="openVaultManagerBtn" class="btn btn-primary btn-sm" type="button">🔒 Secure Vault</button>
+                <button id="openSplitViewCompareBtn" class="btn btn-gold btn-sm" type="button">🪟 Split-View &amp; Ruler</button>
+                <button id="openEncryptPdfBtn" class="btn btn-ghost btn-sm" type="button">🔐 AES-256 PDF</button>
+                <button id="openWatermarkPdfBtn" class="btn btn-ghost btn-sm" type="button">💧 Watermark / Bates</button>
+                <button id="openSplitPdfBtn" class="btn btn-ghost btn-sm" type="button">✂️ Split / Crop</button>
+                <button id="openMetadataScrubBtn" class="btn btn-ghost btn-sm" type="button">🏷️ Info Metadata</button>
+              </div>
+            </div>
+
+            <div class="editorial-card">
               <div class="eyebrow">Zero-Storage Reader</div>
               <h3 style="margin:0;font-family:var(--font-serif);">Quick Open Without Saving Locally</h3>
               <p style="margin:0;font-size:0.85rem;color:var(--text-secondary);line-height:1.5;">
@@ -310,6 +332,12 @@
                 </button>
                 <button id="importFullZipBtn" class="btn btn-ghost" type="button">
                   <span data-icon="upload"></span> Restore ZIP
+                </button>
+                <button id="openEncryptedBackupBtn" class="btn btn-gold" type="button">
+                  🔐 Encrypted Backup (.enc)
+                </button>
+                <button id="openSecurityAuditLogBtn" class="btn btn-ghost" type="button">
+                  🛡️ Security Log
                 </button>
                 <input id="zipRestoreInput" type="file" accept=".zip,application/zip" class="hidden">
               </div>
@@ -423,8 +451,35 @@
       </div>
     </div>
 
+    <!-- Focus Reading Ruler (Draggable Eye-Comfort Line Guide) -->
+    <div id="readingRuler" class="reading-ruler hidden">
+      <div id="readingRulerHandle" class="reading-ruler-handle" title="Drag up/down to move reading line">⇅ Line Guide</div>
+    </div>
+
+    <!-- Page Jump-Back History Pill -->
+    <button id="jumpBackPill" class="jump-back-pill hidden" type="button" title="Jump back to previous page">↩ Back</button>
+
+    <!-- Hands-Free Auto-Scroll Teleprompter Dock -->
+    <div id="autoScrollDock" class="autoscroll-dock hidden">
+      <button id="autoScrollToggleBtn" class="btn btn-primary btn-sm" type="button">Pause</button>
+      <select id="autoScrollSpeedSel" class="select-input" style="width:auto;padding:4px 7px;font-size:0.74rem;" aria-label="Auto-scroll speed">
+        <option value="0.45">Slow</option>
+        <option value="0.9" selected>Medium</option>
+        <option value="1.6">Fast</option>
+        <option value="2.6">Turbo</option>
+      </select>
+      <button id="autoScrollCloseBtn" class="icon-btn" style="width:26px;height:26px;" type="button"><span data-icon="close"></span></button>
+    </div>
+
+    <!-- Tap-Zone Visual Guide Overlay -->
+    <div id="tapZoneGuide" class="tap-zone-guide hidden">
+      <div class="tz-prev">‹ PREV PAGE</div>
+      <div class="tz-center">TAP · MENU</div>
+      <div class="tz-next">NEXT PAGE ›</div>
+    </div>
+
     <!-- Floating Quick Controls (Horizontal Pan Lock, Screen Lock, OCR) -->
-    <div id="floatingRail" class="floating-rail">
+    <div id="floatingRail" class="floating-rail chrome-open">
       <button id="ocrPageFloatBtn" class="float-pill hidden" type="button" title="Run OCR (English + Bengali) on this scanned PDF page">
         <span data-icon="scan"></span> OCR Page
       </button>
@@ -541,7 +596,7 @@
           <button id="cycleModeBtn" class="btn btn-ghost btn-sm" type="button" title="Switch Reading Layout">
             <span data-icon="layout"></span> <span id="layoutModeLabel">Horizontal</span>
           </button>
-          <button id="exportAnnotatedPdfBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Export PDF with highlights, edits & redactions">
+          <button id="exportAnnotatedPdfBtn" class="btn btn-ghost btn-sm hidden" type="button" title="Export PDF with highlights, edits & visual covers">
             <span data-icon="download"></span> Export
           </button>
         </div>
@@ -568,6 +623,7 @@
       <button class="color-swatch violet" data-hl-color="violet" title="Highlight Violet" type="button"></button>
       <button class="btn btn-ghost btn-sm" data-hl-style="underline" title="Underline" type="button"><u>U</u></button>
       <button class="btn btn-ghost btn-sm" data-hl-style="strikethrough" title="Strikethrough" type="button"><s>S</s></button>
+      <button id="selDeselectBtn" class="btn btn-danger btn-sm" style="margin-left:auto;" title="Deselect text" type="button"><span data-icon="close"></span></button>
     </div>
     <div class="sel-row">
       <button id="selNoteBtn" class="btn btn-ghost btn-sm" type="button"><span data-icon="note"></span> Note</button>

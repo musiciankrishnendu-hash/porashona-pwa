@@ -1,9 +1,11 @@
-/* পড়াশোনা (Porashona) Service Worker v3.0.1
- * Precaches full local app shell + optional bundled /vendor/ libraries.
- * Preserves unrelated origin caches, supports offline HEAD for /vendor/, and reports accurate offline readiness.
+/* পড়াশোনা (Porashona) Service Worker v4.0.5
+ * - Precaches full local app shell + optional bundled /vendor/ libraries
+ * - Handles Android Web Share Target (POST /share-target) so users can Share PDFs directly into পড়াশোনা
+ * - Preserves unrelated origin caches, supports offline HEAD for /vendor/, and reports accurate offline readiness
  */
-const SHELL_CACHE = 'porashona-shell-v3.0.1';
-const VENDOR_CACHE = 'porashona-vendor-v3.0.1';
+const SHELL_CACHE = 'porashona-shell-v4.0.5';
+const VENDOR_CACHE = 'porashona-vendor-v4.0.5';
+const SHARED_CACHE = 'porashona-shared-v4.0.5';
 
 const APP_SHELL = [
   './',
@@ -33,6 +35,8 @@ const APP_SHELL = [
   './js/vocab-engine.js',
   './js/backup-engine.js',
   './js/stats-engine.js',
+  './js/vault-engine.js',
+  './js/pro-v4-suite.js',
   './js/app.js'
 ];
 
@@ -52,10 +56,11 @@ self.addEventListener('install', (event) => {
     await Promise.allSettled(
       OPTIONAL_LOCAL_VENDORS.map(async (url) => {
         const res = await fetch(url);
-        if (res.ok) await vendor.put(url, res);
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (res.ok && !ct.includes('text/html')) await vendor.put(url, res);
       })
     );
-    self.skipWaiting();
+    // Safe Update Gate (v4.0.5): wait for explicit SKIP_WAITING when no active saves/exports are running.
   })());
 });
 
@@ -64,7 +69,7 @@ self.addEventListener('activate', (event) => {
     const keys = await caches.keys();
     await Promise.all(
       keys
-        .filter((k) => k.startsWith('porashona-') && k !== SHELL_CACHE && k !== VENDOR_CACHE)
+        .filter((k) => k.startsWith('porashona-') && k !== SHELL_CACHE && k !== VENDOR_CACHE && k !== SHARED_CACHE)
         .map((k) => caches.delete(k))
     );
     await self.clients.claim();
@@ -106,6 +111,8 @@ self.addEventListener('message', (event) => {
       const vendorPaths = vendorKeys.map((r) => new URL(r.url).pathname);
       const hasVendorPath = (suffix) => vendorPaths.some((path) => path.endsWith(suffix));
       const reply = {
+        version: '4.0.5',
+        sharedCacheName: SHARED_CACHE,
         shellCount: shellKeys.length,
         expectedShellCount: APP_SHELL.length,
         vendorCount: vendorKeys.length,
@@ -126,23 +133,58 @@ self.addEventListener('message', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
+  const url = new URL(req.url);
+
+  // Android Web Share Target API: receive shared PDF/MD/TXT files via POST /share-target
+  if (req.method === 'POST' && url.origin === self.location.origin && url.pathname.endsWith('/share-target')) {
+    event.respondWith((async () => {
+      try {
+        const formData = await req.formData();
+        const files = formData.getAll('files').filter((f) => f && typeof f.arrayBuffer === 'function');
+        const cache = await caches.open(SHARED_CACHE);
+        // Clear stale entries first
+        const oldKeys = await cache.keys();
+        await Promise.all(oldKeys.map((k) => cache.delete(k)));
+
+        const metaList = [];
+        for (let i = 0; i < files.length; i++) {
+          const f = files[i];
+          const key = new URL(`./__shared_file_${i}`, self.location.href).href;
+          const headers = new Headers({
+            'Content-Type': f.type || 'application/pdf',
+            'X-Porashona-Filename': encodeURIComponent(f.name || `Shared_Document_${i + 1}.pdf`)
+          });
+          await cache.put(key, new Response(f, { headers }));
+          metaList.push({ key, name: f.name || `Shared_Document_${i + 1}.pdf`, type: f.type || 'application/pdf' });
+        }
+        await cache.put(
+          new URL('./__shared_manifest.json', self.location.href).href,
+          new Response(JSON.stringify({ files: metaList, receivedAt: Date.now() }), {
+            headers: { 'Content-Type': 'application/json' }
+          })
+        );
+      } catch (err) {
+        console.warn('Share target handling error:', err);
+      }
+      return Response.redirect(new URL('./index.html?shared=1', self.location.href).href, 303);
+    })());
+    return;
+  }
+
   if (req.method === 'HEAD') {
-    const headUrl = new URL(req.url);
-    if (headUrl.pathname.includes('/vendor/')) {
+    if (url.pathname.includes('/vendor/')) {
       event.respondWith((async () => {
         const cache = await caches.open(VENDOR_CACHE);
-        const cached = await cache.match(headUrl.href);
+        const cached = await cache.match(url.href);
         if (cached) {
           return new Response(null, { status: 200, headers: cached.headers });
         }
-        return fetch(req);
+        return fetch(req).catch(() => new Response(null, { status: 503 }));
       })());
     }
     return;
   }
   if (req.method !== 'GET') return;
-
-  const url = new URL(req.url);
 
   // Never intercept dictionary API, Gemini API, or external lookup links
   if (

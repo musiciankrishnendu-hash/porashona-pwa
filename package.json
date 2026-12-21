@@ -1,11 +1,15 @@
 {
   "name": "porashona-pwa",
-  "version": "3.0.1",
+  "version": "4.0.5",
   "private": true,
-  "description": "পড়াশোনা v3.0 — Offline-First Literary PDF Reader, Scanner, Editor & Bilingual Study PWA",
+  "type": "module",
+  "description": "পড়াশোনা v4.0.5 — Production-Hardened Offline-First Bilingual PDF Reader, Vault, Scanner & Study PWA",
   "scripts": {
     "fetch-vendors": "node scripts/fetch-vendors.mjs",
-    "build": "node scripts/fetch-vendors.mjs"
+    "build": "node scripts/fetch-vendors.mjs",
+    "verify-vendors": "node scripts/fetch-vendors.mjs --verify-only",
+    "test": "node --test tests/v4-security.test.mjs",
+    "lock-vendors": "node scripts/fetch-vendors.mjs --lock-checksums"
   },
   "engines": {
     "node": ">=18.0.0"

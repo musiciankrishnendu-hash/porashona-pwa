@@ -1,5 +1,5 @@
 /**
- * Vendor Loader for পড়াশোনা (v2.1.2)
+ * Vendor Loader for পড়াশোনা (v4.0.2)
  * Priority 1: Locally bundled /vendor/* files resolved relative to this module (../vendor/*).
  * Priority 2: Pinned CDN mirrors, immediately cached into Service Worker Cache Storage.
  */
@@ -14,7 +14,7 @@ const VENDOR_MAP = {
   },
   pdflib: {
     local: resolveLocalVendor('pdf-lib.min.js'),
-    cdn: 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'
+    cdn: 'https://cdn.jsdelivr.net/npm/@cantoo/pdf-lib@2.11.1/dist/pdf-lib.min.js'
   },
   jszip: {
     local: resolveLocalVendor('jszip.min.js'),
@@ -90,6 +90,7 @@ export async function loadPdfLib() {
 }
 
 export async function loadJsZip() {
+  if (typeof window === 'undefined') return null;
   if (window.JSZip) return window.JSZip;
   try {
     const hasLocal = await assetExistsLocally(VENDOR_MAP.jszip.local);
