@@ -1,0 +1,18 @@
+{
+  "pdf.min.mjs": {
+    "version": "pdfjs-dist@4.10.38",
+    "sha256": null
+  },
+  "pdf.worker.min.mjs": {
+    "version": "pdfjs-dist@4.10.38",
+    "sha256": null
+  },
+  "pdf-lib.min.js": {
+    "version": "@cantoo/pdf-lib@2.11.1",
+    "sha256": null
+  },
+  "jszip.min.js": {
+    "version": "jszip@3.10.1",
+    "sha256": "acc7e41455a80765b5fd9c7ee1b8078a6d160bbbca455aeae854de65c947d59e"
+  }
+}
